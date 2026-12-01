@@ -1,11 +1,13 @@
 # Standard Library Imports
 import asyncio
+import functools
 import io
 import json
 import logging
 import math
 import os
 import re
+import shutil
 import time
 import zipfile
 import urllib.parse
@@ -18,7 +20,7 @@ import aiohttp
 import discord
 import qrcode
 from PIL import (
-    Image, ImageDraw, ImageFont, ImageEnhance, ImageSequence, ImageFilter, ImageOps
+    Image, ImageChops, ImageDraw, ImageFont, ImageEnhance, ImageSequence, ImageFilter, ImageOps
 )
 from discord import app_commands
 from discord.ext import commands
@@ -42,6 +44,44 @@ USER_SELECTED: Dict[int, Tuple[str, float]] = {}
 
 # Import config from extraconfig
 from extraconfig import EXT_BLACKLIST, MAX_JPEG_RECURSIONS, MAX_JPEG_QUALITY
+
+DISCORD_MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+DISCORD_SAFE_UPLOAD_BYTES = int(19.5 * 1024 * 1024)
+FFMPEG_BIN = shutil.which("ffmpeg")
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+IMPACT_FONT_PATH = os.path.join(BASE_DIR, "resources", "impact.ttf")
+
+
+@functools.lru_cache(maxsize=32)
+def _get_impact_font(size: int) -> ImageFont.FreeTypeFont:
+    return ImageFont.truetype(IMPACT_FONT_PATH, size)
+
+
+@functools.lru_cache(maxsize=4)
+def _get_bubble_template(position: str) -> Optional[Image.Image]:
+    """Load speech bubble template as RGBA with transparent exterior below the tail."""
+    path = os.path.join(BASE_DIR, "resources", "bubbles", f"{position}.png")
+    if not os.path.exists(path):
+        return None
+    im = Image.open(path).convert("RGBA")
+    alpha = im.split()[3]
+    if alpha.getextrema()[0] < 255:
+        return im
+
+    # Template lacks an alpha channel (e.g. right.png saved as L): flood-fill exterior from bottom corners
+    rgb = im.convert("RGB")
+    sentinel = (255, 0, 255)
+    ImageDraw.floodfill(rgb, (0, rgb.height - 1), sentinel, thresh=30)
+    ImageDraw.floodfill(rgb, (rgb.width - 1, rgb.height - 1), sentinel, thresh=30)
+    px = rgb.load()
+    mask = Image.new("L", rgb.size, 255)
+    mpx = mask.load()
+    for y in range(rgb.height):
+        for x in range(rgb.width):
+            if px[x, y] == sentinel:
+                mpx[x, y] = 0
+    im.putalpha(mask)
+    return im
 
 
 # View for selecting an image from multiple attachments
@@ -87,98 +127,237 @@ class ImageSelectView(View):
         self.add_item(cancel)
 
 
+def _is_klipy_host(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return host == "klipy.com" or host.endswith(".klipy.com")
+
+
+def _extract_klipy_gif_from_html(html: str) -> Optional[str]:
+    """Extract a .gif URL (or fallback .webp) from a Klipy page's HTML."""
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.DOTALL)
+    if m:
+        try:
+            data = json.loads(m.group(1))
+            gif_urls: List[str] = []
+
+            def walk(obj):
+                if isinstance(obj, dict):
+                    # Prefer explicit gif/hd/md keys first
+                    for k in ("gif", "hd", "md", "sm", "url"):
+                        if k in obj:
+                            walk(obj[k])
+                    for k, v in obj.items():
+                        if k not in ("gif", "hd", "md", "sm", "url"):
+                            walk(v)
+                elif isinstance(obj, list):
+                    for item in obj:
+                        walk(item)
+                elif isinstance(obj, str) and obj.startswith("http"):
+                    path = urllib.parse.urlparse(obj).path.lower()
+                    if path.endswith(".gif"):
+                        gif_urls.append(obj)
+
+            walk(data)
+            if gif_urls:
+                return gif_urls[0]
+        except Exception:
+            pass
+
+    for pattern in (
+        r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
+        r'<meta[^>]+name=["\']twitter:image["\'][^>]+content=["\']([^"\']+)["\']',
+    ):
+        m2 = re.search(pattern, html, re.IGNORECASE)
+        if m2:
+            candidate = m2.group(1)
+            if urllib.parse.urlparse(candidate).path.lower().endswith(".gif"):
+                return candidate
+
+    m3 = re.search(r'(https?://[^"\'\s<>]*klipy\.com/[^"\'\s<>]+\.gif(?:\?[^"\'\s<>]*)?)', html, re.IGNORECASE)
+    if m3:
+        return m3.group(1)
+
+    # Fallback: og:image even if .webp (caller will try upgrading .webp -> .gif)
+    m4 = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']', html, re.IGNORECASE)
+    if m4:
+        return m4.group(1)
+    return None
+
+
+async def _upgrade_klipy_webp_to_gif(session: aiohttp.ClientSession, url: str) -> str:
+    """If a Klipy CDN URL ends in .webp, probe its .gif sibling and return it when valid."""
+    if not _is_klipy_host(url):
+        return url
+    parsed = urllib.parse.urlparse(url)
+    if not parsed.path.lower().endswith(".webp"):
+        return url
+
+    gif_path = re.sub(r"\.webp$", ".gif", parsed.path, flags=re.IGNORECASE)
+    gif_url = urllib.parse.urlunparse(parsed._replace(path=gif_path))
+    try:
+        async with session.head(gif_url, allow_redirects=True, timeout=6) as h:
+            ctype = h.headers.get("Content-Type", "").lower()
+            if h.status == 200 and ("gif" in ctype or str(h.url).lower().endswith(".gif")):
+                return str(h.url)
+    except Exception:
+        pass
+    try:
+        async with session.get(gif_url, allow_redirects=True, headers={"Range": "bytes=0-63"}, timeout=6) as g:
+            ctype = g.headers.get("Content-Type", "").lower()
+            if g.status in (200, 206) and ("gif" in ctype or str(g.url).lower().endswith(".gif")):
+                return str(g.url)
+    except Exception:
+        pass
+    return url
+
+
+async def _resolve_media_url(session: Optional[aiohttp.ClientSession], url: str) -> Optional[str]:
+    """Return a direct media URL (or same URL) if it appears to be image/video."""
+    if not session:
+        return None
+
+    if _is_klipy_host(url):
+        path = urllib.parse.urlparse(url).path.lower()
+        if path.endswith(".gif"):
+            return url
+        if path.endswith(".webp"):
+            return await _upgrade_klipy_webp_to_gif(session, url)
+        try:
+            async with session.get(
+                url,
+                allow_redirects=True,
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=8,
+            ) as g:
+                ctype = g.headers.get("Content-Type", "").lower()
+                final = str(g.url)
+                if "gif" in ctype:
+                    return final
+                if "webp" in ctype:
+                    return await _upgrade_klipy_webp_to_gif(session, final)
+                if "html" in ctype or not ctype:
+                    html = await g.text(errors="ignore")
+                    extracted = _extract_klipy_gif_from_html(html)
+                    if extracted:
+                        return await _upgrade_klipy_webp_to_gif(session, extracted)
+        except Exception:
+            pass
+
+    try:
+        async with session.head(url, allow_redirects=True, timeout=6) as h:
+            ctype = h.headers.get("Content-Type", "").lower()
+            if ctype.startswith("image/") or "gif" in ctype or "webp" in ctype or ctype.startswith("video/"):
+                final = str(h.url)
+                return await _upgrade_klipy_webp_to_gif(session, final)
+    except Exception:
+        pass
+
+    try:
+        headers = {"Range": "bytes=0-8191"}
+        async with session.get(url, allow_redirects=True, headers=headers, timeout=8) as g:
+            ctype = g.headers.get("Content-Type", "").lower()
+            final = str(g.url)
+            if ctype.startswith("image/") or "gif" in ctype or "webp" in ctype or ctype.startswith("video/"):
+                return await _upgrade_klipy_webp_to_gif(session, final)
+
+            path = urllib.parse.urlparse(final).path.lower()
+            if any(path.endswith(ext) for ext in ('.png', '.jpg', '.jpeg', '.gif', '.webp', '.mp4', '.webm')):
+                return await _upgrade_klipy_webp_to_gif(session, final)
+
+            if "tenor.com" in final:
+                text = await g.text()
+                m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', text, re.DOTALL)
+                if m:
+                    try:
+                        data = json.loads(m.group(1))
+                        media = (
+                            data.get("props", {})
+                                .get("pageProps", {})
+                                .get("post", {})
+                                .get("media")
+                        )
+                        if media and isinstance(media, list) and media:
+                            main = media[0]
+                            for key in ("gif", "mediumgif", "mp4", "preview", "tinygif"):
+                                if isinstance(main.get(key), dict) and main[key].get("url"):
+                                    return main[key]["url"]
+                            for key in ("url",):
+                                if main.get(key):
+                                    return main.get(key)
+                    except Exception:
+                        pass
+
+                m2 = re.search(r'<meta[^>]+property=["\']og:(?:image|video)["\'][^>]+content=["\']([^"\']+)["\']', text)
+                if m2:
+                    return m2.group(1)
+    except Exception:
+        pass
+
+    return None
+
+
 @app_commands.context_menu(name="Select image")
 async def select_image(interaction: discord.Interaction, message: discord.Message):
     """Context menu: choose an image/gif/link from a message and store it for 30 minutes."""
     await interaction.response.defer(ephemeral=True)
 
     valid_attachments: List[Tuple[str, str]] = []
+    session = interaction.client.http_session
 
     # 1) Direct attachments (Discord-hosted) - highest priority
     for a in message.attachments:
         if a.filename and a.filename.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.webp')):
             valid_attachments.append((a.url, a.filename))
 
-    # 2) Embeds (images/thumbnails/provider url)
-    for e in message.embeds:
-        if getattr(e, "image", None) and getattr(e.image, "url", None):
-            url = e.image.url
-            valid_attachments.append((url, os.path.basename(urllib.parse.urlparse(url).path) or url))
-        if getattr(e, "thumbnail", None) and getattr(e.thumbnail, "url", None):
-            url = e.thumbnail.url
-            valid_attachments.append((url, os.path.basename(urllib.parse.urlparse(url).path) or url))
-        if getattr(e, "url", None):
-            url = e.url
-            if url.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.webp')):
-                valid_attachments.append((url, os.path.basename(urllib.parse.urlparse(url).path) or url))
-
-    # 3) URLs in message content
+    # 2) URLs in message content (resolve Tenor/Klipy/direct links before embed thumbnails)
     url_pattern = r"(https?://[^\s<>]+)"
     found_links = re.findall(url_pattern, message.content or "")
-
-    async def resolve_media_url(session: aiohttp.ClientSession, url: str) -> Optional[str]:
-        """Return a direct media URL (or same URL) if it appears to be image/video by checking headers or Tenor fallback."""
-        try:
-            async with session.head(url, allow_redirects=True, timeout=6) as h:
-                ctype = h.headers.get("Content-Type", "").lower()
-                if ctype.startswith("image/") or "gif" in ctype or "webp" in ctype or ctype.startswith("video/"):
-                    return str(h.url)
-        except Exception:
-            pass
-
-        try:
-            headers = {"Range": "bytes=0-8191"}
-            async with session.get(url, allow_redirects=True, headers=headers, timeout=8) as g:
-                ctype = g.headers.get("Content-Type", "").lower()
-                final = str(g.url)
-                if ctype.startswith("image/") or "gif" in ctype or "webp" in ctype or ctype.startswith("video/"):
-                    return final
-
-                path = urllib.parse.urlparse(final).path.lower()
-                if any(path.endswith(ext) for ext in ('.png', '.jpg', '.jpeg', '.gif', '.webp', '.mp4', '.webm')):
-                    return final
-
-                if "tenor.com" in final:
-                    text = await g.text()
-                    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', text, re.DOTALL)
-                    if m:
-                        try:
-                            data = json.loads(m.group(1))
-                            media = (
-                                data.get("props", {})
-                                    .get("pageProps", {})
-                                    .get("post", {})
-                                    .get("media")
-                            )
-                            if media and isinstance(media, list) and media:
-                                main = media[0]
-                                for key in ("gif", "mediumgif", "mp4", "preview", "tinygif"):
-                                    if isinstance(main.get(key), dict) and main[key].get("url"):
-                                        return main[key]["url"]
-                                for key in ("url",):
-                                    if main.get(key):
-                                        return main.get(key)
-                        except Exception:
-                            pass
-
-                    m2 = re.search(r'<meta[^>]+property=["\']og:(?:image|video)["\'][^>]+content=["\']([^"\']+)["\']', text)
-                    if m2:
-                        return m2.group(1)
-        except Exception:
-            pass
-
-        return None
-
-    session = interaction.client.http_session
     if session:
         for link in found_links:
             try:
-                resolved = await resolve_media_url(session, link)
+                resolved = await _resolve_media_url(session, link)
                 if resolved:
                     fname = os.path.basename(urllib.parse.urlparse(resolved).path) or resolved
                     valid_attachments.append((resolved, fname))
             except Exception:
                 pass
+
+    # 3) Embeds (resolve Klipy/Tenor embed page URLs first, upgrade Klipy .webp previews to .gif)
+    for e in message.embeds:
+        embed_url = getattr(e, "url", None)
+        embed_resolved_klipy = False
+        if embed_url and session and _is_klipy_host(embed_url):
+            try:
+                resolved = await _resolve_media_url(session, embed_url)
+                if resolved:
+                    fname = os.path.basename(urllib.parse.urlparse(resolved).path) or resolved
+                    valid_attachments.append((resolved, fname))
+                    embed_resolved_klipy = True
+            except Exception:
+                pass
+
+        for media_obj in (getattr(e, "image", None), getattr(e, "thumbnail", None)):
+            if media_obj and getattr(media_obj, "url", None):
+                url = media_obj.url
+                if _is_klipy_host(url):
+                    if embed_resolved_klipy and url.lower().split("?")[0].endswith(".webp"):
+                        continue
+                    if session:
+                        url = await _upgrade_klipy_webp_to_gif(session, url)
+                valid_attachments.append((url, os.path.basename(urllib.parse.urlparse(url).path) or url))
+
+        if embed_url and not embed_resolved_klipy:
+            if embed_url.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.webp')):
+                valid_attachments.append((embed_url, os.path.basename(urllib.parse.urlparse(embed_url).path) or embed_url))
+
+    # Drop Klipy .webp duplicates if a .gif was resolved for the same message
+    has_klipy_gif = any(_is_klipy_host(u) and urllib.parse.urlparse(u).path.lower().endswith(".gif") for u, _ in valid_attachments)
+    if has_klipy_gif:
+        valid_attachments = [
+            (u, f) for u, f in valid_attachments
+            if not (_is_klipy_host(u) and urllib.parse.urlparse(u).path.lower().endswith(".webp"))
+        ]
 
     seen = set()
     filtered = []
@@ -281,10 +460,27 @@ class ImageCommands(app_commands.Group):
             return None
 
     async def _send_image_bytes(self, interaction: discord.Interaction, data: bytes, filename: str):
-        """Helper to send image bytes as a Discord file with size metadata."""
+        """Send image bytes as a Discord file, falling back to Litterbox if over 20 MB."""
         size_kb = len(data) / 1024
         size_str = f"{size_kb:.1f} KB" if size_kb < 1024 else f"{size_kb/1024:.2f} MB"
-        
+
+        if len(data) > DISCORD_MAX_UPLOAD_BYTES:
+            url = await upload_to_litterbox(
+                data,
+                filename,
+                session=getattr(self.bot, "http_session", None),
+            )
+            if url:
+                await interaction.followup.send(
+                    content=f"`{filename}` | **{size_str}** (over 20 MB Discord limit)\n{url}"
+                )
+            else:
+                await interaction.followup.send(
+                    content=f"❌ `{filename}` is **{size_str}** (over Discord's 20 MB limit) and fallback hosting failed.",
+                    ephemeral=True,
+                )
+            return
+
         bio = io.BytesIO(data)
         file = discord.File(bio, filename=filename)
         await interaction.followup.send(content=f"`{filename}` | **{size_str}**", file=file)
@@ -330,78 +526,304 @@ class ImageCommands(app_commands.Group):
                 frames = []
         return frames, duration
 
-    def _frames_to_gif_bytes(self, frames: List[Image.Image], duration_ms: int = 80, loop: int = 0) -> bytes:
-        """
-        Saves frames to bytes with professional quality.
-        - Single frame: PNG (losless)
-        - Multiple: GIF with adaptive palette and smart transparency.
-        """
-        bio = io.BytesIO()
-        
-        if len(frames) > 200:
-            log.info(f"Optimizing {len(frames)} frames for performance.")
-            w, h = frames[0].size
-            if max(w, h) > 500:
-                frames = self._resize_if_needed(frames, max_dim=480)
-            
-            if len(frames) > 200:
-                frames = frames[::2]
-                duration_ms *= 2
-            
-            if len(frames) > 300:
-                frames = frames[:300]
+    def _encode_gif_pillow(
+        self,
+        frames: List[Image.Image],
+        duration_ms: int = 80,
+        loop: int = 0,
+        *,
+        max_colors: int = 256,
+    ) -> bytes:
+        """Encode one or more PIL frames to GIF using a shared global palette."""
+        if not frames:
+            return b""
 
-        if len(frames) == 1:
-            frame = frames[0]
-            if frame.mode != "RGBA":
-                frame = frame.convert("RGBA")
-            frame.save(bio, format="PNG", optimize=True)
-            return bio.getvalue()
-
-        processed_frames = []
-        has_transparency = False
-        
         first_rgba = frames[0].convert("RGBA")
         extrema = first_rgba.getextrema()
-        if len(extrema) == 4 and extrema[3][0] < 255:
-            has_transparency = True
+        has_transparency = len(extrema) == 4 and extrema[3][0] < 255
+        palette_limit = min(255 if has_transparency else 256, max_colors)
 
+        # Build one shared global palette from up to 4 evenly spaced frames
+        sample_indices = sorted({int(i * (len(frames) - 1) / max(1, min(3, len(frames) - 1))) for i in range(min(4, len(frames)))})
+        thumb_w = min(160, frames[0].width)
+        thumb_h = max(1, int(frames[0].height * (thumb_w / max(1, frames[0].width))))
+        strip = Image.new("RGB", (thumb_w, thumb_h * len(sample_indices)))
+        for idx, fi in enumerate(sample_indices):
+            strip.paste(frames[fi].convert("RGB").resize((thumb_w, thumb_h), Image.Resampling.BILINEAR), (0, idx * thumb_h))
+        global_palette = strip.quantize(colors=palette_limit, method=Image.Quantize.MEDIANCUT)
+
+        processed_frames = []
         for f in frames:
             rgb = f.convert("RGB")
-            p_frame = rgb.quantize(colors=255 if has_transparency else 256, method=Image.Quantize.MAXCOVERAGE)
-            
+            p_frame = rgb.quantize(palette=global_palette, dither=Image.Dither.FLOYDSTEINBERG)
             if has_transparency:
                 alpha = f.convert("RGBA").split()[3]
                 mask = Image.eval(alpha, lambda a: 255 if a < 128 else 0)
                 p_frame.paste(255, mask)
-            
             processed_frames.append(p_frame)
 
+        bio = io.BytesIO()
         save_kwargs = {
             "format": "GIF",
-            "save_all": True,
-            "append_images": processed_frames[1:],
             "loop": loop,
-            "duration": duration_ms,
-            "disposal": 2 if has_transparency else 1,
-            "optimize": True
+            "optimize": True,
         }
-        
+        if len(processed_frames) > 1:
+            save_kwargs.update({
+                "save_all": True,
+                "append_images": processed_frames[1:],
+                "duration": max(20, int(duration_ms or 80)),
+                "disposal": 2 if has_transparency else 1,
+            })
         if has_transparency:
             save_kwargs["transparency"] = 255
 
         processed_frames[0].save(bio, **save_kwargs)
         return bio.getvalue()
 
+    def _encode_raw_frames_ffmpeg(
+        self,
+        frames: List[Image.Image],
+        duration_ms: int = 80,
+        loop: int = 0,
+        *,
+        max_colors: int = 256,
+    ) -> Optional[bytes]:
+        """Encode PIL RGBA frames via ffmpeg palettegen/paletteuse. Returns None if unavailable/failed."""
+        if not FFMPEG_BIN or not frames:
+            return None
+
+        w, h = frames[0].size
+        fps = max(1.0, min(50.0, 1000.0 / max(20, int(duration_ms or 80))))
+        single = len(frames) == 1
+        stats_mode = "single" if single else "diff"
+        dither = "floyd_steinberg" if single else "bayer:bayer_scale=3:diff_mode=rectangle"
+        vf = (
+            f"split[s0][s1];"
+            f"[s0]palettegen=max_colors={max_colors}:reserve_transparent=on:stats_mode={stats_mode}[p];"
+            f"[s1][p]paletteuse=dither={dither}:alpha_threshold=128"
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = os.path.join(tmpdir, "out.gif")
+            cmd = [
+                FFMPEG_BIN, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "rawvideo", "-pix_fmt", "rgba",
+                "-s", f"{w}x{h}", "-r", f"{fps:.3f}",
+                "-i", "pipe:0",
+                "-vf", vf,
+                "-loop", str(loop),
+                out_path,
+            ]
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                assert proc.stdin is not None
+                for f in frames:
+                    rgba = f if f.mode == "RGBA" else f.convert("RGBA")
+                    if rgba.size != (w, h):
+                        rgba = rgba.resize((w, h), Image.Resampling.LANCZOS)
+                    proc.stdin.write(rgba.tobytes())
+                proc.stdin.close()
+                proc.wait(timeout=45)
+            except Exception as e:
+                proc.kill()
+                proc.wait()
+                log.warning(f"ffmpeg raw frame encoding failed: {e}")
+                return None
+
+            if proc.returncode != 0 or not os.path.exists(out_path):
+                err = proc.stderr.read().decode(errors="ignore") if proc.stderr else ""
+                log.warning(f"ffmpeg exited {proc.returncode}: {err[-300:]}")
+                return None
+
+            with open(out_path, "rb") as f:
+                return f.read()
+
+    def _stream_webp_to_gif_ffmpeg(
+        self,
+        data: bytes,
+        max_dim: int = 900,
+        fps_cap: Optional[int] = None,
+        max_colors: int = 256,
+    ) -> Optional[bytes]:
+        """Stream animated WebP frames one-by-one into ffmpeg to keep Python RAM flat."""
+        if not FFMPEG_BIN:
+            return None
+
+        im = Image.open(io.BytesIO(data))
+        w, h = im.size
+        scale = min(1.0, max_dim / max(1, max(w, h)))
+        tw = max(1, int(round(w * scale)))
+        th = max(1, int(round(h * scale)))
+        duration_ms = max(20, int(im.info.get("duration") or 80))
+        src_fps = 1000.0 / duration_ms
+        fps = min(src_fps, float(fps_cap)) if fps_cap else min(src_fps, 50.0)
+        step = max(1, int(round(src_fps / fps))) if fps_cap and src_fps > fps_cap else 1
+
+        vf = (
+            f"split[s0][s1];"
+            f"[s0]palettegen=max_colors={max_colors}:reserve_transparent=on:stats_mode=diff[p];"
+            f"[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle:alpha_threshold=128"
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = os.path.join(tmpdir, "out.gif")
+            cmd = [
+                FFMPEG_BIN, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "rawvideo", "-pix_fmt", "rgba",
+                "-s", f"{tw}x{th}", "-r", f"{fps:.3f}",
+                "-i", "pipe:0",
+                "-vf", vf,
+                "-loop", "0",
+                out_path,
+            ]
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                assert proc.stdin is not None
+                canvas = Image.new("RGBA", (w, h))
+                for idx, frame in enumerate(ImageSequence.Iterator(im)):
+                    dispose = frame.info.get("disposal", 0)
+                    if dispose == 2:
+                        canvas = Image.new("RGBA", (w, h))
+                    rgba_frame = frame.convert("RGBA")
+                    if frame.tile:
+                        try:
+                            crop_box = frame.tile[0][1]
+                            canvas.paste(rgba_frame.crop(crop_box), crop_box, rgba_frame.crop(crop_box))
+                        except Exception:
+                            canvas.alpha_composite(rgba_frame)
+                    else:
+                        canvas.alpha_composite(rgba_frame)
+                    if idx % step != 0:
+                        continue
+                    out_frame = canvas if (tw, th) == (w, h) else canvas.resize((tw, th), Image.Resampling.LANCZOS)
+                    proc.stdin.write(out_frame.tobytes())
+                proc.stdin.close()
+                proc.wait(timeout=45)
+            except Exception as e:
+                proc.kill()
+                proc.wait()
+                log.warning(f"ffmpeg animated webp stream failed: {e}")
+                return None
+
+            if proc.returncode != 0 or not os.path.exists(out_path):
+                return None
+            with open(out_path, "rb") as f:
+                return f.read()
+
+    def _force_gif_sync(self, data: bytes) -> bytes:
+        """Convert image/animation bytes into an optimized GIF, fitting under 20 MB when possible."""
+        im = Image.open(io.BytesIO(data))
+        is_animated = getattr(im, "is_animated", False) and getattr(im, "n_frames", 1) > 1
+        is_anim_webp = im.format == "WEBP" and is_animated
+        im.close()
+
+        presets = [(900, None, 256), (640, 20, 256), (480, 15, 256), (360, 12, 128)]
+        best_bytes: Optional[bytes] = None
+
+        if FFMPEG_BIN:
+            if is_anim_webp:
+                for max_dim, fps_cap, max_colors in presets:
+                    res = self._stream_webp_to_gif_ffmpeg(data, max_dim=max_dim, fps_cap=fps_cap, max_colors=max_colors)
+                    if res:
+                        best_bytes = res
+                        if len(res) <= DISCORD_SAFE_UPLOAD_BYTES:
+                            return res
+            else:
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    in_path = os.path.join(tmpdir, "input")
+                    out_path = os.path.join(tmpdir, "out.gif")
+                    with open(in_path, "wb") as f:
+                        f.write(data)
+
+                    for max_dim, fps_cap, max_colors in presets:
+                        filters = [f"scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease:flags=lanczos"]
+                        if fps_cap and is_animated:
+                            filters.append(f"fps={fps_cap}")
+                        stats_mode = "diff" if is_animated else "single"
+                        dither = "bayer:bayer_scale=3:diff_mode=rectangle" if is_animated else "floyd_steinberg"
+                        vf = (
+                            f"{','.join(filters)},split[s0][s1];"
+                            f"[s0]palettegen=max_colors={max_colors}:reserve_transparent=on:stats_mode={stats_mode}[p];"
+                            f"[s1][p]paletteuse=dither={dither}:alpha_threshold=128"
+                        )
+                        cmd = [
+                            FFMPEG_BIN, "-y", "-hide_banner", "-loglevel", "error",
+                            "-i", in_path, "-vf", vf,
+                        ]
+                        if is_animated:
+                            cmd += ["-loop", "0"]
+                        cmd.append(out_path)
+                        proc = subprocess.run(cmd, capture_output=True, timeout=45)
+                        if proc.returncode == 0 and os.path.exists(out_path):
+                            with open(out_path, "rb") as f:
+                                res = f.read()
+                            best_bytes = res
+                            if len(res) <= DISCORD_SAFE_UPLOAD_BYTES:
+                                return res
+
+        if best_bytes:
+            return best_bytes
+
+        # Pillow fallback if ffmpeg is missing or failed
+        frames, duration = self._load_frames_from_bytes(data)
+        for max_dim, fps_cap, max_colors in presets:
+            scaled = self._resize_if_needed(frames, max_dim=max_dim)
+            dur = duration
+            if fps_cap and len(scaled) > 1:
+                src_fps = 1000.0 / max(20, int(duration or 80))
+                if src_fps > fps_cap:
+                    step = max(2, int(round(src_fps / fps_cap)))
+                    scaled = scaled[::step]
+                    dur = int(duration * step)
+            res = self._encode_gif_pillow(scaled, duration_ms=dur, max_colors=max_colors)
+            best_bytes = res
+            if len(res) <= DISCORD_SAFE_UPLOAD_BYTES:
+                return res
+        return best_bytes or b""
+
+    def _frames_to_gif_bytes(self, frames: List[Image.Image], duration_ms: int = 80, loop: int = 0) -> bytes:
+        """
+        Saves frames to bytes.
+        - Single frame: PNG (lossless)
+        - Multiple: GIF via ffmpeg palettegen/paletteuse (or shared-palette Pillow fallback).
+        """
+        if len(frames) > 200:
+            log.info(f"Optimizing {len(frames)} frames for performance.")
+            w, h = frames[0].size
+            if max(w, h) > 500:
+                frames = self._resize_if_needed(frames, max_dim=480)
+            if len(frames) > 200:
+                frames = frames[::2]
+                duration_ms *= 2
+            if len(frames) > 300:
+                frames = frames[:300]
+
+        if len(frames) == 1:
+            bio = io.BytesIO()
+            frame = frames[0]
+            if frame.mode != "RGBA":
+                frame = frame.convert("RGBA")
+            frame.save(bio, format="PNG", optimize=True)
+            return bio.getvalue()
+
+        res = self._encode_raw_frames_ffmpeg(frames, duration_ms=duration_ms, loop=loop)
+        if res:
+            return res
+        return self._encode_gif_pillow(frames, duration_ms=duration_ms, loop=loop)
+
     def wrap_text(self, text: str, font: ImageFont.ImageFont, max_width: int) -> List[str]:
+        max_width = max(1, int(max_width))
         lines = []
         for word in text.split():
-            while font.getlength(word) > max_width:
-                for i in range(1, len(word)+1):
+            while font.getlength(word) > max_width and len(word) > 1:
+                split_idx = 1
+                for i in range(2, len(word) + 1):
                     if font.getlength(word[:i]) > max_width:
-                        lines.append(word[:i-1])
-                        word = word[i-1:]
                         break
+                    split_idx = i
+                lines.append(word[:split_idx])
+                word = word[split_idx:]
             lines.append(word)
 
         wrapped_lines = []
@@ -416,7 +838,7 @@ class ImageCommands(app_commands.Group):
                 current_line = word
         if current_line:
             wrapped_lines.append(current_line)
-        return wrapped_lines
+        return wrapped_lines or [""]
 
     def _draw_text_centered(
         self,
@@ -452,11 +874,15 @@ class ImageCommands(app_commands.Group):
         draw = ImageDraw.Draw(new_img)
         draw.rectangle([0, box_y, w, box_y + box_h], fill=bg_color)
 
-        lh = font.getbbox("Ay")[3]
+        bbox = font.getbbox("Ay")
+        lh = max(1, (bbox[3] - bbox[1]) + max(2, int((bbox[3] - bbox[1]) * 0.18)))
+        total_h = len(wrapped_lines) * lh
+        start_y = box_y + max(padding, (box_h - total_h) // 2) - bbox[1]
         for i, line in enumerate(wrapped_lines):
-            tw = draw.textbbox((0,0), line, font=font)[2]
-            tx = (w - tw) // 2
-            ty = box_y + padding + i * lh
+            lb = draw.textbbox((0, 0), line, font=font)
+            tw = lb[2] - lb[0]
+            tx = (w - tw) // 2 - lb[0]
+            ty = start_y + i * lh
             draw.text((tx, ty), line, font=font, fill=(0, 0, 0))
 
         return new_img
@@ -495,7 +921,7 @@ class ImageCommands(app_commands.Group):
         return out_frames
 
     def _motion_blur_frame(self, img: Image.Image, radius: float, angle: float) -> Image.Image:
-        """Applies high-quality motion blur by shifting and blending the image."""
+        """Applies directional motion blur by averaging symmetric shifted samples."""
         R = int(round(radius))
         if R <= 1:
             return img
@@ -504,24 +930,31 @@ class ImageCommands(app_commands.Group):
         dx = math.cos(rad)
         dy = math.sin(rad)
 
-        blended = img.convert("RGBA")
-        steps = min(30, R)
-        step_dist = R / steps
+        src = img.convert("RGBA")
+        # Pad edge pixels by repeating border via resize/crop? Keeping affine with uniform running mean
+        steps = max(3, min(40, R))
+        if steps % 2 == 0:
+            steps += 1
+        half = steps // 2
+        step_dist = (R * 2.0) / max(1, steps - 1)
 
-        for i in range(1, steps):
-            factor = 1.0 / (i + 1)
-            offset_x = int(round(dx * i * step_dist))
-            offset_y = int(round(dy * i * step_dist))
-            
-            shifted = img.transform(
-                img.size,
+        acc = None
+        for idx, k in enumerate(range(-half, half + 1)):
+            offset_x = dx * k * step_dist
+            offset_y = dy * k * step_dist
+            shifted = src.transform(
+                src.size,
                 Image.Transform.AFFINE,
                 (1, 0, offset_x, 0, 1, offset_y),
-                resample=Image.Resampling.BILINEAR
+                resample=Image.Resampling.BILINEAR,
             )
-            blended = Image.blend(blended, shifted.convert("RGBA"), factor)
+            if acc is None:
+                acc = shifted
+            else:
+                acc = Image.blend(acc, shifted, 1.0 / (idx + 1))
 
-        return blended.convert(img.mode)
+        assert acc is not None
+        return acc.convert(img.mode)
 
     def _resize_if_needed(self, frames: List[Image.Image], max_dim: int = 900) -> List[Image.Image]:
         """Resize frames so largest side <= max_dim to avoid massive processing."""
@@ -586,13 +1019,60 @@ class ImageCommands(app_commands.Group):
         if not data:
             return await interaction.followup.send("❌ No image provided or selection found.", ephemeral=True)
 
-        frames, duration = self._load_frames_from_bytes(data)
-        if len(frames) == 1:
-            frames = frames * 2
-        frames = self._resize_if_needed(frames, max_dim=900)
-        gif = self._frames_to_gif_bytes(frames, duration_ms=duration)
+        gif = await asyncio.to_thread(self._force_gif_sync, data)
+        if not gif:
+            return await interaction.followup.send("❌ Failed to convert image to GIF.", ephemeral=True)
         log.successtrace(f"ForceGIF success for {interaction.user.id}")
         await self._send_image_bytes(interaction, gif, "forced.gif")
+
+    def _caption_sync(self, data: bytes, caption: str, bottom: bool) -> Tuple[bytes, str]:
+        frames, duration = self._load_frames_from_bytes(data)
+        if not frames:
+            return b"", ""
+        frames = self._resize_if_needed(frames, max_dim=900)
+
+        w, h = frames[0].size
+        font_size = max(24, min(96, int(w * 0.11)))
+        min_font = 16
+        padding = max(8, int(font_size * 0.25))
+
+        font = _get_impact_font(font_size)
+        wrapped_lines = []
+        for para in caption.split("\n"):
+            wrapped_lines.extend(self.wrap_text(para, font, w - 2 * padding))
+
+        bbox = font.getbbox("Ay")
+        lh = max(1, (bbox[3] - bbox[1]) + max(2, int((bbox[3] - bbox[1]) * 0.18)))
+        box_h = len(wrapped_lines) * lh + 2 * padding
+
+        while box_h > h * 0.45 and font_size > min_font:
+            font_size -= 2
+            padding = max(6, int(font_size * 0.25))
+            font = _get_impact_font(font_size)
+            wrapped_lines = []
+            for para in caption.split("\n"):
+                wrapped_lines.extend(self.wrap_text(para, font, w - 2 * padding))
+            bbox = font.getbbox("Ay")
+            lh = max(1, (bbox[3] - bbox[1]) + max(2, int((bbox[3] - bbox[1]) * 0.18)))
+            box_h = len(wrapped_lines) * lh + 2 * padding
+
+        out_frames = [
+            self._draw_text_centered(
+                f,
+                wrapped_lines,
+                font,
+                box_h,
+                bottom=bottom,
+                padding=padding,
+            )
+            for f in frames
+        ]
+
+        if len(frames) == 1:
+            bio = io.BytesIO()
+            out_frames[0].save(bio, format="PNG", optimize=True)
+            return bio.getvalue(), "captioned.png"
+        return self._frames_to_gif_bytes(out_frames, duration_ms=duration), "captioned.gif"
 
     @app_commands.command(name="caption", description="Add a caption at the top or bottom of an image (accepts gifs).")
     @cooldown(cl=15, tm=30.0, ft=3)
@@ -614,56 +1094,10 @@ class ImageCommands(app_commands.Group):
         if not data:
             return await interaction.followup.send("❌ No image provided or selection found.", ephemeral=True)
 
-        frames, duration = self._load_frames_from_bytes(data)
-        frames = self._resize_if_needed(frames, max_dim=900)
-
-        # Calculate font sizing and wrap layout ONCE using the first frame
-        w, h = frames[0].size
-        font_path = os.path.join(os.getcwd(), "resources", "impact.ttf")
-        
-        font_size = max(16, min(64, int(w * 0.08)))
-        padding = max(6, int(font_size * 0.25))
-        
-        font = ImageFont.truetype(font_path, font_size)
-        wrapped_lines = []
-        for para in caption.split("\n"):
-            wrapped_lines.extend(self.wrap_text(para, font, w - 2 * padding))
-            
-        lh = font.getbbox("Ay")[3]
-        box_h = len(wrapped_lines) * lh + 2 * padding
-
-        while box_h > h * 0.35 and font_size > 12:
-            font_size -= 2
-            padding = max(6, int(font_size * 0.25))
-            font = ImageFont.truetype(font_path, font_size)
-            wrapped_lines = []
-            for para in caption.split("\n"):
-                wrapped_lines.extend(self.wrap_text(para, font, w - 2 * padding))
-            lh = font.getbbox("Ay")[3]
-            box_h = len(wrapped_lines) * lh + 2 * padding
-
-        # Draw centered text block across all frames
-        out_frames = []
-        for f in frames:
-            framed = self._draw_text_centered(
-                f,
-                wrapped_lines,
-                font,
-                box_h,
-                bottom=bottom,
-                padding=padding
-            )
-            out_frames.append(framed)
-
-        if len(frames) == 1:
-            final_img = out_frames[0]
-            bio = io.BytesIO()
-            final_img.save(bio, format="PNG")
-            bio.seek(0)
-            await self._send_image_bytes(interaction, bio.read(), "captioned.png")
-        else:
-            gif = self._frames_to_gif_bytes(out_frames, duration_ms=duration)
-            await self._send_image_bytes(interaction, gif, "captioned.gif")
+        out_bytes, fname = await asyncio.to_thread(self._caption_sync, data, caption, bottom)
+        if not out_bytes:
+            return await interaction.followup.send("❌ Failed to process image.", ephemeral=True)
+        await self._send_image_bytes(interaction, out_bytes, fname)
 
     @app_commands.command(name="jpegify", description="Apply JPEG artifacting. Set recursions to repeat the effect.")
     @app_commands.describe(
@@ -681,6 +1115,7 @@ class ImageCommands(app_commands.Group):
         image: Optional[discord.Attachment] = None,
         image_url: Optional[str] = None,
     ):
+        await interaction.response.defer()
         if image and (image.filename.lower().endswith(EXT_BLACKLIST)):
             return await interaction.followup.send("❌ Invalid image extension! Try using a PNG, WEBP or JPEG.")
         elif image_url and image_url.split("?")[0].lower().endswith(EXT_BLACKLIST):
@@ -690,8 +1125,6 @@ class ImageCommands(app_commands.Group):
             return await interaction.followup.send(f"❌ Recursions too high! Max is {MAX_JPEG_RECURSIONS}.", ephemeral=True)
         
         log.info(f"Jpegify invoked by {interaction.user.id} (recursions: {recursions})")
-        await interaction.response.defer()
-        
         recursions = max(1, min(25, recursions))
         quality = max(1, min(100, quality))
         
@@ -699,10 +1132,13 @@ class ImageCommands(app_commands.Group):
         if not data:
             return await interaction.followup.send("❌ No image provided or selection found.", ephemeral=True)
 
-        frames, duration = self._load_frames_from_bytes(data)
-        frames = self._resize_if_needed(frames, max_dim=900)
-        out_frames = self._jpegify_bytes(frames, recursions=recursions, quality=quality, scale_down=scale_down)
-        gif = self._frames_to_gif_bytes(out_frames, duration_ms=duration)
+        def _work():
+            frames, duration = self._load_frames_from_bytes(data)
+            frames = self._resize_if_needed(frames, max_dim=900)
+            out_frames = self._jpegify_bytes(frames, recursions=recursions, quality=quality, scale_down=scale_down)
+            return self._frames_to_gif_bytes(out_frames, duration_ms=duration)
+
+        gif = await asyncio.to_thread(_work)
         await self._send_image_bytes(interaction, gif, f"jpegified_q{quality}_x{recursions}.gif")
 
     @app_commands.command(name="avatar", description="Get a user's avatar (or your own by default).")
@@ -832,42 +1268,73 @@ class ImageCommands(app_commands.Group):
         data = await self._resolve_image_bytes(interaction, image, image_url)
         if not data:
             return await interaction.followup.send("❌ No image provided or selection found.", ephemeral=True)
-        frames, duration = self._load_frames_from_bytes(data)
-        frames = self._resize_if_needed(frames, max_dim=1200)
-        out = [self._flip_frame(f, axis) for f in frames]
-        gif = self._frames_to_gif_bytes(out, duration_ms=duration)
+        def _work():
+            frames, duration = self._load_frames_from_bytes(data)
+            frames = self._resize_if_needed(frames, max_dim=1200)
+            out = [self._flip_frame(f, axis) for f in frames]
+            return self._frames_to_gif_bytes(out, duration_ms=duration)
+
+        gif = await asyncio.to_thread(_work)
         await self._send_image_bytes(interaction, gif, f"flipped_{axis}.gif")
 
     def _sphere_project_frame(self, src: Image.Image, phase: float, out_size: Tuple[int, int]) -> Image.Image:
         src_w, src_h = src.size
         w, h = out_size
         src_rgba = src.convert("RGBA")
-        src_px = src_rgba.load()
 
-        dst = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        dst_px = dst.load()
+        tiled = Image.new("RGBA", (src_w * 2, src_h))
+        tiled.paste(src_rgba, (0, 0))
+        tiled.paste(src_rgba, (src_w, 0))
 
         cx = w / 2.0
         cy = h / 2.0
         rx = w / 2.0
         ry = h / 2.0
+        step = max(8, min(16, w // 24))
+        phase_mod = phase % (2 * math.pi)
+        meshes = []
 
-        for y in range(h):
-            ny = (y - cy) / ry
-            for x in range(w):
-                nx = (x - cx) / rx
+        def map_pt(px: int, py: int) -> Tuple[float, float]:
+            nx = (px - cx) / rx
+            ny = (py - cy) / ry
+            r2 = nx * nx + ny * ny
+            if r2 >= 1.0:
+                scale = 0.999 / math.sqrt(max(r2, 1e-9))
+                nx *= scale
+                ny *= scale
                 r2 = nx * nx + ny * ny
-                if r2 > 1.0:
+            z = math.sqrt(max(0.0, 1.0 - r2))
+            lon = math.atan2(nx, z) + phase_mod
+            lat = math.asin(max(-1.0, min(1.0, ny)))
+            sx = (lon / (2 * math.pi) + 0.5) * src_w
+            sy = max(0.0, min(src_h - 1.0, (0.5 - lat / math.pi) * src_h))
+            return sx, sy
+
+        for y0 in range(0, h, step):
+            y1 = min(h, y0 + step)
+            for x0 in range(0, w, step):
+                x1 = min(w, x0 + step)
+                pts = [(x0, y0), (x0, y1), (x1, y1), (x1, y0)]
+                if all(((px - cx) / rx) ** 2 + ((py - cy) / ry) ** 2 > 1.3 for px, py in pts):
                     continue
-                z = math.sqrt(1.0 - r2)
-                lon = math.atan2(nx, z) + phase
-                lat = math.asin(ny)
-                src_x = (lon / (2 * math.pi) + 0.5) * src_w
-                src_y = (0.5 - lat / math.pi) * src_h
-                sx = int(src_x) % src_w
-                sy = int(max(0, min(src_h - 1, src_y)))
-                dst_px[x, y] = src_px[sx, sy]
-        return dst
+                uvs = [map_pt(px, py) for px, py in pts]
+                base_u = uvs[0][0]
+                fixed: List[float] = []
+                for u, v in uvs:
+                    while u - base_u > src_w * 0.5:
+                        u -= src_w
+                    while base_u - u > src_w * 0.5:
+                        u += src_w
+                    if u < 0:
+                        u += src_w
+                    fixed.extend((u, v))
+                meshes.append(((x0, y0, x1, y1), tuple(fixed)))
+
+        warped = tiled.transform((w, h), Image.Transform.MESH, meshes, resample=Image.Resampling.BILINEAR)
+        mask = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, w - 1, h - 1), fill=255)
+        warped.putalpha(ImageChops.multiply(warped.split()[3], mask))
+        return warped
 
     @app_commands.command(name="globe", description="Wrap an image onto a rotating globe (exports a GIF).")
     @cooldown(cl=20, tm=30.0, ft=3)
@@ -892,19 +1359,19 @@ class ImageCommands(app_commands.Group):
         if not data:
             return await interaction.followup.send("❌ No image provided or selection found.", ephemeral=True)
 
-        src_frames, _ = self._load_frames_from_bytes(data)
-        base = src_frames[0].convert("RGBA")
-        out_w = min(600, base.width)
-        out_h = out_w
-        base_small = base.resize((out_w * 2, out_h), Image.LANCZOS)
-        
-        globe_frames = []
-        for i in range(frames_count):
-            phase = 2 * math.pi * (i / frames_count) * rotations
-            frm = self._sphere_project_frame(base_small, phase, (out_w, out_h))
-            globe_frames.append(frm)
+        def _work():
+            src_frames, _ = self._load_frames_from_bytes(data)
+            base = src_frames[0].convert("RGBA")
+            out_w = min(480, max(128, base.width))
+            out_h = out_w
+            base_small = base.resize((out_w * 2, out_h), Image.Resampling.LANCZOS)
+            globe_frames = [
+                self._sphere_project_frame(base_small, 2 * math.pi * (i / frames_count) * rotations, (out_w, out_h))
+                for i in range(frames_count)
+            ]
+            return self._frames_to_gif_bytes(globe_frames, duration_ms=80)
 
-        gif = self._frames_to_gif_bytes(globe_frames, duration_ms=80)
+        gif = await asyncio.to_thread(_work)
         await self._send_image_bytes(interaction, gif, "globe.gif")
 
     @app_commands.command(name="blur", description="Apply a blur effect (Gaussian, Box, or Motion) to an image.")
@@ -929,29 +1396,39 @@ class ImageCommands(app_commands.Group):
         image_url: Optional[str] = None,
     ):
         await interaction.response.defer()
+        # Handle prefix usage like `f!blur 20` where the number lands in `type`
+        blur_type = str(type).lower().strip()
+        if blur_type not in ("gaussian", "box", "motion"):
+            try:
+                radius = float(blur_type)
+                blur_type = "gaussian"
+            except ValueError:
+                blur_type = "gaussian"
+
         radius = max(0.1, min(50.0, radius))
 
         data = await self._resolve_image_bytes(interaction, image, image_url)
         if not data:
             return await interaction.followup.send("❌ No image provided or selection found.", ephemeral=True)
 
-        frames, duration = self._load_frames_from_bytes(data)
-        frames = self._resize_if_needed(frames, max_dim=900)
+        def _work():
+            frames, duration = self._load_frames_from_bytes(data)
+            frames = self._resize_if_needed(frames, max_dim=900)
+            out_frames = []
+            for f in frames:
+                if blur_type == "gaussian":
+                    blurred = f.filter(ImageFilter.GaussianBlur(radius=radius))
+                elif blur_type == "box":
+                    blurred = f.filter(ImageFilter.BoxBlur(radius=radius))
+                else:
+                    blurred = self._motion_blur_frame(f, radius=radius, angle=angle)
+                out_frames.append(blurred)
+            return self._frames_to_gif_bytes(out_frames, duration_ms=duration)
 
-        out_frames = []
-        for f in frames:
-            if type == "gaussian":
-                blurred = f.filter(ImageFilter.GaussianBlur(radius=radius))
-            elif type == "box":
-                blurred = f.filter(ImageFilter.BoxBlur(radius=radius))
-            else:  # motion
-                blurred = self._motion_blur_frame(f, radius=radius, angle=angle)
-            out_frames.append(blurred)
+        gif = await asyncio.to_thread(_work)
+        await self._send_image_bytes(interaction, gif, f"blurred_{blur_type}.gif")
 
-        gif = self._frames_to_gif_bytes(out_frames, duration_ms=duration)
-        await self._send_image_bytes(interaction, gif, f"blurred_{type}.gif")
-
-    @app_commands.command(name="hueshift", description="Shift the hue of an image (wraps around HSV color wheel).")
+    @app_commands.command(name="hueshift", description="Shift the hue of an image (degrees 0-360 or fraction 0.0-1.0).")
     @cooldown(cl=10, tm=25.0, ft=3)
     async def hueshift(
         self,
@@ -962,10 +1439,9 @@ class ImageCommands(app_commands.Group):
     ):
         await interaction.response.defer()
         
-        # Support both degrees (0-360) and fraction (0-1.0)
         if abs(shift) > 1.0:
             shift = shift / 360.0
-        shift = shift % 1.0  # normalize [0, 1)
+        shift = shift % 1.0
 
         if image and (image.filename.lower().endswith(EXT_BLACKLIST)):
             return await interaction.followup.send("❌ Invalid image extension! Try using a PNG, WEBP or JPEG.")
@@ -976,27 +1452,23 @@ class ImageCommands(app_commands.Group):
         if not data:
             return await interaction.followup.send("❌ No image provided or selection found.", ephemeral=True)
 
-        frames, duration = self._load_frames_from_bytes(data)
-        frames = self._resize_if_needed(frames, max_dim=900)
+        shift_amount = int(round(shift * 256)) % 256
 
-        shift_amount = int(round(shift * 255))
+        def _work():
+            frames, duration = self._load_frames_from_bytes(data)
+            frames = self._resize_if_needed(frames, max_dim=900)
+            lut = [(i + shift_amount) % 256 for i in range(256)]
+            out_frames = []
+            for f in frames:
+                rgba = f if f.mode == "RGBA" else f.convert("RGBA")
+                h_ch, s_ch, v_ch = rgba.convert("RGB").convert("HSV").split()
+                h_ch = h_ch.point(lut)
+                shifted = Image.merge("HSV", (h_ch, s_ch, v_ch)).convert("RGBA")
+                shifted.putalpha(rgba.split()[3])
+                out_frames.append(shifted)
+            return self._frames_to_gif_bytes(out_frames, duration_ms=duration)
 
-        out_frames = []
-        for f in frames:
-            rgb = f.convert("RGB")
-            h_ch, s_ch, v_ch = rgb.convert("HSV").split()
-            # Shift hue channel using point() — runs in compiled C, no numpy needed
-            h_ch = h_ch.point(lambda px: (px + shift_amount) % 256)
-            shifted_rgb = Image.merge("HSV", (h_ch, s_ch, v_ch)).convert("RGB")
-            if f.mode == 'RGBA':
-                shifted = shifted_rgb.convert("RGBA")
-                alpha = f.split()[3]
-                shifted.putalpha(alpha)
-            else:
-                shifted = shifted_rgb.convert("RGBA")
-            out_frames.append(shifted)
-
-        gif = self._frames_to_gif_bytes(out_frames, duration_ms=duration)
+        gif = await asyncio.to_thread(_work)
         await self._send_image_bytes(interaction, gif, "hueshifted.gif")
     
     @app_commands.command(name="invert", description="Invert the colors of an image.")
@@ -1013,26 +1485,24 @@ class ImageCommands(app_commands.Group):
         if not data:
             return await interaction.followup.send("❌ No image provided or selection found.", ephemeral=True)
 
-        frames, duration = self._load_frames_from_bytes(data)
-        frames = self._resize_if_needed(frames, max_dim=1200)
+        def _work():
+            frames, duration = self._load_frames_from_bytes(data)
+            frames = self._resize_if_needed(frames, max_dim=1200)
+            inv_lut = [255 - i for i in range(256)]
+            out_frames = []
+            for f in frames:
+                r, g, b, a = f.convert("RGBA").split()
+                out_frames.append(Image.merge("RGBA", (r.point(inv_lut), g.point(inv_lut), b.point(inv_lut), a)))
+            return self._frames_to_gif_bytes(out_frames, duration_ms=duration)
 
-        out_frames = []
-        for f in frames:
-            r, g, b, a = f.split()
-            r = r.point(lambda i: 255 - i)
-            g = g.point(lambda i: 255 - i)
-            b = b.point(lambda i: 255 - i)
-            inverted = Image.merge("RGBA", (r, g, b, a))
-            out_frames.append(inverted)
-
-        gif = self._frames_to_gif_bytes(out_frames, duration_ms=duration)
+        gif = await asyncio.to_thread(_work)
         await self._send_image_bytes(interaction, gif, "inverted.gif")
     
     @app_commands.command(name="speechbubble", description="Add a speech bubble caption to an image (caption is optional).")
     @app_commands.describe(
         position="Where the bubble tail points (left, right)",
         caption="Text to put in the bubble (optional)",
-        style="Bubble style: 'overlay' (floating white bubble) or 'cutout' (transparent top cutout)",
+        style="Bubble style: 'overlay' (floating bubble) or 'cutout' (transparent top cutout)",
         text_color="Color of the text (default: black)",
         bubble_color="Color of the bubble (default: white)"
     )
@@ -1065,116 +1535,111 @@ class ImageCommands(app_commands.Group):
         elif image_url and image_url.split("?")[0].lower().endswith(EXT_BLACKLIST):
             return await interaction.followup.send("❌ Invalid url extension! Try using a PNG, WEBP or JPEG.")
 
+        bubble_base = _get_bubble_template(position.value)
+        if bubble_base is None:
+            return await interaction.followup.send(f"❌ Missing bubble template for '{position.value}'!", ephemeral=True)
+
         data = await self._resolve_image_bytes(interaction, image, image_url)
         if not data:
             return await interaction.followup.send("❌ No image provided or selection found.", ephemeral=True)
 
-        frames, duration = self._load_frames_from_bytes(data)
-        frames = self._resize_if_needed(frames, max_dim=900)
+        colors = {
+            "white": (255, 255, 255, 255),
+            "black": (0, 0, 0, 255),
+            "red": (231, 76, 60, 255),
+            "blue": (52, 152, 219, 255),
+            "green": (46, 204, 113, 255),
+            "yellow": (241, 196, 15, 255),
+            "purple": (155, 89, 182, 255),
+            "pink": (254, 156, 181, 255),
+            "grey": (127, 140, 141, 255),
+            "gray": (127, 140, 141, 255),
+        }
+        c_text = colors.get(text_color.lower().strip(), (0, 0, 0, 255))
+        c_bubble = colors.get(bubble_color.lower().strip(), (255, 255, 255, 255))
 
-        bubble_path = os.path.join(os.getcwd(), "resources", "bubbles", f"{position.value}.png")
-        if not os.path.exists(bubble_path):
-            return await interaction.followup.send(f"❌ Missing bubble template for '{position.value}'!", ephemeral=True)
+        def _work():
+            frames, duration = self._load_frames_from_bytes(data)
+            frames = self._resize_if_needed(frames, max_dim=900)
+            w, h = frames[0].size
 
-        bubble_base = Image.open(bubble_path).convert("RGBA")
-
-        # Color parsers
-        def get_rgba(color_name: str, default_val: Tuple[int,int,int,int]) -> Tuple[int,int,int,int]:
-            colors = {
-                "white": (255, 255, 255, 255),
-                "black": (0, 0, 0, 255),
-                "red": (231, 76, 60, 255),
-                "blue": (52, 152, 219, 255),
-                "green": (46, 204, 113, 255),
-                "yellow": (241, 196, 15, 255),
-                "purple": (155, 89, 182, 255),
-                "pink": (254, 156, 181, 255),
-                "grey": (127, 140, 141, 255),
-                "gray": (127, 140, 141, 255),
-            }
-            return colors.get(color_name.lower().strip(), default_val)
-
-        c_text = get_rgba(text_color, (0, 0, 0, 255))
-        c_bubble = get_rgba(bubble_color, (255, 255, 255, 255))
-
-        out_frames = []
-        for frame in frames:
-            tmp = frame.copy().convert("RGBA")
-            w, h = tmp.size
-
-            if caption:
-                target_h = int(h * 0.18)
-            else:
-                target_h = int(h * 0.12)
-            target_w = int(w * 0.85)
-
-            # Resize bubble template
             bubble_w, bubble_h = bubble_base.size
             aspect_ratio = bubble_w / bubble_h
-            calculated_w = int(target_h * aspect_ratio)
-            if calculated_w > target_w:
-                target_w = calculated_w
-                if target_w > w * 0.9:
-                    target_w = int(w * 0.9)
-                    target_h = int(target_w / aspect_ratio)
+            target_w = w
+            max_h = int(h * (0.34 if caption else 0.28))
+            target_h = max(32, min(max_h, int(round(target_w / aspect_ratio))))
 
-            # Base template colored to custom bubble color
-            colored_bubble = Image.new("RGBA", bubble_base.size, c_bubble)
-            bubble_mask = bubble_base.split()[3]
-            bubble = Image.new("RGBA", bubble_base.size, (0, 0, 0, 0))
-            bubble.paste(colored_bubble, (0,0), mask=bubble_mask)
-            bubble = bubble.resize((target_w, target_h), Image.LANCZOS)
-
-            bx = int((w - target_w) / 2)
-            by = int(h * 0.05)
-
-            if style == "cutout":
-                # Create transparent cutout top header
-                header_h = target_h + by * 2
-                top_bar = Image.new("RGBA", (w, header_h), c_bubble)
-                
-                # Erase bubble shape from top bar
-                bubble_alpha = bubble.split()[3]
-                top_bar.paste((0, 0, 0, 0), (bx, by), mask=bubble_alpha)
-                
-                # Composite top bar onto the original frame
-                tmp.paste(top_bar, (0, 0), top_bar)
+            # Tint bubble while keeping dark border outline
+            b_alpha = bubble_base.split()[3]
+            if c_bubble[:3] == (0, 0, 0):
+                tinted_rgb = Image.new("RGB", bubble_base.size, (0, 0, 0))
             else:
-                # Opaque Overlay style
-                tmp.alpha_composite(bubble, (bx, by))
+                tinted_rgb = ImageChops.multiply(
+                    bubble_base.convert("RGB"),
+                    Image.new("RGB", bubble_base.size, c_bubble[:3]),
+                )
+            bubble = tinted_rgb.convert("RGBA")
+            bubble.putalpha(b_alpha)
+            bubble = bubble.resize((target_w, target_h), Image.Resampling.LANCZOS)
+            scaled_alpha = bubble.split()[3]
 
+            # Fit caption font once inside the upper bubble body (above tail)
+            font = None
+            lines: List[str] = []
+            line_height = 0
+            centered_y = 0
             if caption:
-                draw = ImageDraw.Draw(tmp)
-                font = ImageFont.truetype(os.path.join(os.getcwd(), "resources", "impact.ttf"), 36)
-                padding = int(target_h * 0.15)
-                text_box_w = target_w - padding * 2
+                body_h = max(20, int(target_h * 0.62))
+                text_box_w = max(20, int(target_w * 0.80))
+                font_size = max(12, min(48, int(body_h * 0.45)))
+                while font_size >= 12:
+                    font = _get_impact_font(font_size)
+                    lines = []
+                    for para in caption.split("\n"):
+                        lines.extend(self.wrap_text(para, font, text_box_w))
+                    bbox = font.getbbox("Ay")
+                    line_height = max(1, (bbox[3] - bbox[1]) + 2)
+                    if len(lines) * line_height <= body_h or font_size == 12:
+                        break
+                    font_size -= 2
+                centered_y = max(4, (body_h - len(lines) * line_height) // 2) - font.getbbox("Ay")[1]
 
-                lines = self.wrap_text(caption, font, text_box_w)
-                line_height = font.getbbox("Ay")[3]
-                total_text_height = len(lines) * line_height
-                centered_y = by + (target_h - total_text_height) // 2
+            inv_mask = Image.eval(scaled_alpha, lambda a: 255 - a)
+            stroke_w = 2 if style == "cutout" else 0
+            stroke_fill = (255, 255, 255, 255) if c_text == (0, 0, 0, 255) else (0, 0, 0, 255)
 
-                # If cutout, we use high contrast stroke since background is transparent.
-                # If overlay, we use a clean thin stroke or no stroke.
-                stroke_w = 2 if style == "cutout" else 0
-                stroke_fill = (255, 255, 255, 255) if c_text == (0, 0, 0, 255) else (0, 0, 0, 255)
+            out_frames = []
+            for frame in frames:
+                tmp = frame.copy().convert("RGBA")
+                if style == "cutout":
+                    # Erase the speech bubble shape from the top of the image
+                    top_alpha = tmp.split()[3]
+                    full_mask = Image.new("L", (w, h), 255)
+                    full_mask.paste(inv_mask, (0, 0))
+                    tmp.putalpha(ImageChops.multiply(top_alpha, full_mask))
+                else:
+                    tmp.alpha_composite(bubble, (0, 0))
 
-                for i, line in enumerate(lines):
-                    lw = font.getlength(line)
-                    tx = bx + (target_w - lw) / 2
-                    ty = centered_y + i * line_height
-                    draw.text(
-                        (tx, ty),
-                        line,
-                        font=font,
-                        fill=c_text,
-                        stroke_width=stroke_w,
-                        stroke_fill=stroke_fill
-                    )
+                if caption and font is not None:
+                    draw = ImageDraw.Draw(tmp)
+                    for i, line in enumerate(lines):
+                        lb = draw.textbbox((0, 0), line, font=font)
+                        lw = lb[2] - lb[0]
+                        tx = (w - lw) // 2 - lb[0]
+                        ty = centered_y + i * line_height
+                        draw.text(
+                            (tx, ty),
+                            line,
+                            font=font,
+                            fill=c_text,
+                            stroke_width=stroke_w,
+                            stroke_fill=stroke_fill,
+                        )
+                out_frames.append(tmp)
 
-            out_frames.append(tmp)
+            return self._frames_to_gif_bytes(out_frames, duration_ms=duration)
 
-        gif = self._frames_to_gif_bytes(out_frames, duration_ms=duration)
+        gif = await asyncio.to_thread(_work)
         await self._send_image_bytes(interaction, gif, "speechbubble.gif")
 
     @app_commands.command(name="swirl", description="Apply a swirl effect to an image.")
@@ -1200,39 +1665,44 @@ class ImageCommands(app_commands.Group):
         if not data:
             return await interaction.followup.send("❌ No image provided or selection found.", ephemeral=True)
 
-        frames, duration = self._load_frames_from_bytes(data)
-        frames = self._resize_if_needed(frames, max_dim=900)
+        def _work():
+            frames, duration = self._load_frames_from_bytes(data)
+            frames = self._resize_if_needed(frames, max_dim=900)
+            w, h = frames[0].size
+            cx, cy = w / 2.0, h / 2.0
+            step = max(8, min(12, min(w, h) // 20))
+            meshes = []
 
-        out_frames = []
-        for f in frames:
-            img = f.convert("RGBA")
-            w, h = img.size
-            cx, cy = w / 2, h / 2
-            src_px = img.load()
+            def swirl_pt(px: int, py: int) -> Tuple[float, float]:
+                dx = px - cx
+                dy = py - cy
+                dist = math.sqrt(dx * dx + dy * dy)
+                if dist < radius:
+                    ang = strength * (radius - dist) / radius
+                    s = math.sin(ang)
+                    c = math.cos(ang)
+                    sx = cx + c * dx - s * dy
+                    sy = cy + s * dx + c * dy
+                    return max(0.0, min(w - 1.0, sx)), max(0.0, min(h - 1.0, sy))
+                return float(px), float(py)
 
-            dst = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-            dst_px = dst.load()
+            for y0 in range(0, h, step):
+                y1 = min(h, y0 + step)
+                for x0 in range(0, w, step):
+                    x1 = min(w, x0 + step)
+                    pts = [(x0, y0), (x0, y1), (x1, y1), (x1, y0)]
+                    uvs = []
+                    for px, py in pts:
+                        uvs.extend(swirl_pt(px, py))
+                    meshes.append(((x0, y0, x1, y1), tuple(uvs)))
 
-            for y in range(h):
-                for x in range(w):
-                    dx = x - cx
-                    dy = y - cy
-                    dist = math.sqrt(dx * dx + dy * dy)
-                    if dist < radius:
-                        angle = strength * (radius - dist) / radius
-                        s = math.sin(angle)
-                        c = math.cos(angle)
-                        src_x = int(cx + c * dx - s * dy)
-                        src_y = int(cy + s * dx + c * dy)
-                    else:
-                        src_x, src_y = x, y
-                    src_x = max(0, min(w - 1, src_x))
-                    src_y = max(0, min(h - 1, src_y))
-                    dst_px[x, y] = src_px[src_x, src_y]
+            out_frames = [
+                f.convert("RGBA").transform((w, h), Image.Transform.MESH, meshes, resample=Image.Resampling.BILINEAR)
+                for f in frames
+            ]
+            return self._frames_to_gif_bytes(out_frames, duration_ms=duration)
 
-            out_frames.append(dst)
-
-        gif = self._frames_to_gif_bytes(out_frames, duration_ms=duration)
+        gif = await asyncio.to_thread(_work)
         await self._send_image_bytes(interaction, gif, "swirled.gif")
 
     @app_commands.command(name="imagefy", description="Convert last image sent by bot to PNG or JPG.")
@@ -1351,14 +1821,26 @@ class ImageCommands(app_commands.Group):
         if not data_bytes:
             return await interaction.followup.send("❌ No image provided or selection found.", ephemeral=True)
 
-        frames, _ = self._load_frames_from_bytes(data_bytes)
+        def _scan_qr():
+            frames, _ = self._load_frames_from_bytes(data_bytes)
+            for frame in frames:
+                rgba = frame.convert("RGBA")
+                # Composite onto white so transparent QR PNGs don't turn solid black
+                white_bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                white_bg.paste(rgba, mask=rgba.split()[3])
+                gray = ImageOps.grayscale(white_bg)
+                if min(gray.size) < 200:
+                    scale = max(2, 200 // max(1, min(gray.size)))
+                    gray = gray.resize((gray.width * scale, gray.height * scale), Image.Resampling.NEAREST)
+                found = decode(gray)
+                if found:
+                    return found
+                found = decode(ImageOps.invert(gray))
+                if found:
+                    return found
+            return []
 
-        decoded_objs = []
-        for frame in frames:
-            gray = ImageOps.grayscale(frame)
-            decoded_objs = decode(gray)
-            if decoded_objs:
-                break
+        decoded_objs = await asyncio.to_thread(_scan_qr)
 
         if not decoded_objs:
             return await interaction.followup.send("❌ No QR code detected in the image.", ephemeral=True)
@@ -1401,7 +1883,7 @@ class ImageCommands(app_commands.Group):
 class ImageCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.bot.loop.create_task(self._periodic_cleanup())
+        self._cleanup_task: Optional[asyncio.Task] = None
 
     async def _periodic_cleanup(self):
         while True:
@@ -1414,6 +1896,11 @@ class ImageCog(commands.Cog):
     async def cog_load(self):
         self.bot.tree.add_command(ImageCommands(self.bot))
         self.bot.tree.add_command(select_image)
+        self._cleanup_task = asyncio.create_task(self._periodic_cleanup())
+
+    async def cog_unload(self):
+        if self._cleanup_task and not self._cleanup_task.done():
+            self._cleanup_task.cancel()
 
 
 async def setup(bot):

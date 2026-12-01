@@ -64,7 +64,7 @@ def attach(bot: discord.Client) -> None:
     original = bot.setup_hook  # bound method on the instance
 
     async def _setup_hook() -> None:
+        asyncio.get_running_loop().create_task(_serve(bot), name="health-server")
         await original()
-        asyncio.get_event_loop().create_task(_serve(bot), name="health-server")
 
     bot.setup_hook = _setup_hook  # instance-level override, class untouched

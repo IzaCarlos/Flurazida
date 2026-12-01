@@ -259,3 +259,42 @@ class TestModerationTargetChecker:
         
         res = await check_moderation_target(interaction, target, bot, "mute")
         assert res is None
+
+
+@pytest.mark.asyncio
+async def test_clear_case_expiry_prevents_repeated_unban(tmp_path, monkeypatch):
+    """Expired ban cases cleared via clear_case_expiry should not be returned again."""
+    import aiosqlite
+    import database.manager as db_mod
+
+    mod_db = str(tmp_path / "mod.db")
+    conn = await aiosqlite.connect(mod_db)
+    await conn.execute("""
+        CREATE TABLE cases (
+            case_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            case_number INTEGER NOT NULL,
+            guild_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            username TEXT,
+            reason TEXT NOT NULL,
+            action_type TEXT NOT NULL,
+            timestamp INTEGER NOT NULL,
+            moderator_id INTEGER NOT NULL,
+            expiry INTEGER DEFAULT 0,
+            UNIQUE (guild_id, case_number)
+        )
+    """)
+    await conn.commit()
+    monkeypatch.setattr(db_mod.db, "_moderator_conn", conn)
+
+    try:
+        await db_mod.insert_case(111, 222, "baduser", "spam", "ban", 333, timestamp=100, expiry=200)
+        expired = await db_mod.get_expired_cases(None, "ban", now=300)
+        assert expired == [(111, 222)]
+
+        cleared = await db_mod.clear_case_expiry(111, 222, "ban")
+        assert cleared == 1
+        assert await db_mod.get_expired_cases(None, "ban", now=300) == []
+    finally:
+        monkeypatch.setattr(db_mod.db, "_moderator_conn", None)
+        await conn.close()

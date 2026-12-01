@@ -35,6 +35,7 @@ import health
 from config import IS_ALPHA, get_activity
 from database import (
     get_expired_cases,
+    clear_case_expiry,
     periodic_backup,
     init_databases,
     ECONOMY_DB_PATH,
@@ -986,10 +987,9 @@ async def global_blacklist_check(interaction: Interaction) -> bool:
                     # Dynamic Cooldown Override
                     if cooldown_val > 0:
                         now = time.time()
-                        if user_id not in bot._custom_cooldowns:
-                            bot._custom_cooldowns[user_id] = {}
-                        
-                        last_use = bot._custom_cooldowns[user_id].get(cmd_name, 0)
+                        user_cd = bot._custom_cooldowns.setdefault(user_id, {})
+
+                        last_use = user_cd.get(cmd_name, 0)
                         if now - last_use < cooldown_val:
                             retry_after = cooldown_val - (now - last_use)
                             await interaction.response.send_message(
@@ -997,8 +997,16 @@ async def global_blacklist_check(interaction: Interaction) -> bool:
                                 ephemeral=True
                             )
                             return False
-                            
-                        bot._custom_cooldowns[user_id][cmd_name] = now
+
+                        user_cd[cmd_name] = now
+                        # Prune expired custom cooldown entries to keep dict bounded
+                        if len(bot._custom_cooldowns) > 256:
+                            stale_users = [
+                                uid for uid, cmds in bot._custom_cooldowns.items()
+                                if all(now - ts >= 3600 for ts in cmds.values())
+                            ]
+                            for uid in stale_users:
+                                bot._custom_cooldowns.pop(uid, None)
 
     return True
 
@@ -1064,9 +1072,11 @@ async def moderation_expiry_task():
                     try:
                         user = await bot.fetch_user(user_id)
                         await guild.unban(user, reason="Ban expired")
+                        await clear_case_expiry(guild_id, user_id, "ban")
                         log.trace(f"Unbanned {user} ({user_id}) from {guild.name}")
                     except discord.NotFound:
-                        log.warning(f"User {user_id} not found when unbanning.")
+                        await clear_case_expiry(guild_id, user_id, "ban")
+                        log.warning(f"User {user_id} not found or already unbanned; cleared expiry.")
                     except Exception as e:
                         log.critical(f"Failed to unban {user_id} in {guild_id}: {e}")
 

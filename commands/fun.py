@@ -13,6 +13,7 @@ import re
 import subprocess
 import threading
 import time
+import urllib.parse
 import secrets
 import platform
 from datetime import timezone, timedelta, datetime
@@ -47,6 +48,33 @@ CACHE_DURATION = 86400
 MAX_AMOUNT = 1e8
 MAX_VALUE = 1e8
 MAX_SIMPLE_ROLL_BREAKDOWN = 1500
+DEFAULT_HTTP_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/html;q=0.9",
+}
+
+_URBAN_BLOCKED_RE = re.compile(
+    r"\b(?:"
+    r"n[i1!|l*]+[g9]{2,}[e3a4@u]+[hrsz]*"
+    r"|f[a@4*]+[g9]{2,}(?:[o0e3i1]*t)?s*"
+    r"|k[i1!|]+k[e3]+s*"
+    r"|ch[i1!|]+nks*"
+    r"|sp[i1!|]+cs*"
+    r"|tr[a@4]+nn(?:y|ies)"
+    r"|r[e3]+t[a@4]+rd(?:ed|s)?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _is_urban_entry_safe(entry: dict) -> bool:
+    for field in ("word", "definition", "example"):
+        val = entry.get(field) or ""
+        # Strip Urban Dictionary [bracket] markup before checking boundaries
+        cleaned = val.replace("[", "").replace("]", "")
+        if _URBAN_BLOCKED_RE.search(cleaned):
+            return False
+    return True
 
 
 def format_simple_roll_message(mention: str, dice: str, total, breakdown: str) -> str:
@@ -511,7 +539,7 @@ class FunCommands(app_commands.Group):
         session = self.bot.http_session
         if session:
             try:
-                async with session.get("https://uselessfacts.jsph.pl/random.json?language=en") as resp:
+                async with session.get("https://uselessfacts.jsph.pl/random.json?language=en", headers=DEFAULT_HTTP_HEADERS, timeout=10) as resp:
                     if resp.status == 200:
                         data = await resp.json()
                         fun_fact = data.get("text", "No fun fact found.")
@@ -692,21 +720,27 @@ class FunCommands(app_commands.Group):
             log.error("HTTP session missing for cat command")
             await interaction.followup.send("😿 HTTP session not available.", ephemeral=True)
             return
-        async with session.get("https://api.thecatapi.com/v1/images/search") as resp:
-            if resp.status != 200:
-                log.error(f"Cat API failed: {resp.status}")
-                await interaction.followup.send("❌ Failed to fetch cat image.", ephemeral=True)
-                return
-            data = await resp.json()
-            if not data or "url" not in data[0]:
-                await interaction.followup.send("😿 No cat image found.", ephemeral=True)
-                return
-            cat_url = data[0]["url"]
-            cat_id = data[0].get("id", "unknown")
-            embed = discord.Embed(title="🐱 Random Cat", color=0x3498db)
-            embed.set_image(url=cat_url)
-            embed.set_footer(text=f"Cat ID: {cat_id}")
-            await interaction.followup.send(embed=embed, ephemeral=False)
+        try:
+            async with session.get("https://api.thecatapi.com/v1/images/search", headers=DEFAULT_HTTP_HEADERS, timeout=10) as resp:
+                if resp.status != 200:
+                    log.error(f"Cat API failed: {resp.status}")
+                    await interaction.followup.send("❌ Failed to fetch cat image.", ephemeral=True)
+                    return
+                data = await resp.json()
+        except Exception as e:
+            log.error(f"Cat API error: {e}")
+            await interaction.followup.send("❌ Error contacting Cat API.", ephemeral=True)
+            return
+
+        if not data or "url" not in data[0]:
+            await interaction.followup.send("😿 No cat image found.", ephemeral=True)
+            return
+        cat_url = data[0]["url"]
+        cat_id = data[0].get("id", "unknown")
+        embed = discord.Embed(title="🐱 Random Cat", color=0x3498db)
+        embed.set_image(url=cat_url)
+        embed.set_footer(text=f"Cat ID: {cat_id}")
+        await interaction.followup.send(embed=embed, ephemeral=False)
 
     @app_commands.command(name="dog", description="Get a random dog image")
     @cooldown(cl=5, tm=20.0, ft=3)
@@ -718,19 +752,25 @@ class FunCommands(app_commands.Group):
             log.error("HTTP session missing for dog command")
             await interaction.followup.send("🐶 HTTP session not available.", ephemeral=True)
             return
-        async with session.get("https://dog.ceo/api/breeds/image/random") as resp:
-            if resp.status != 200:
-                log.error(f"Dog API failed: {resp.status}")
-                await interaction.followup.send("🐶 Failed to fetch a dog image.", ephemeral=True)
-                return
-            data = await resp.json()
-            if "message" not in data or not data["message"]:
-                await interaction.followup.send("🐶 No dog image found.", ephemeral=True)
-                return
-            dog_url = data["message"]
-            embed = discord.Embed(title="🐶 Random Dog", color=0x3498db)
-            embed.set_image(url=dog_url)
-            await interaction.followup.send(embed=embed, ephemeral=False)
+        try:
+            async with session.get("https://dog.ceo/api/breeds/image/random", headers=DEFAULT_HTTP_HEADERS, timeout=10) as resp:
+                if resp.status != 200:
+                    log.error(f"Dog API failed: {resp.status}")
+                    await interaction.followup.send("🐶 Failed to fetch a dog image.", ephemeral=True)
+                    return
+                data = await resp.json()
+        except Exception as e:
+            log.error(f"Dog API error: {e}")
+            await interaction.followup.send("🐶 Error contacting Dog API.", ephemeral=True)
+            return
+
+        if "message" not in data or not data["message"]:
+            await interaction.followup.send("🐶 No dog image found.", ephemeral=True)
+            return
+        dog_url = data["message"]
+        embed = discord.Embed(title="🐶 Random Dog", color=0x3498db)
+        embed.set_image(url=dog_url)
+        await interaction.followup.send(embed=embed, ephemeral=False)
 
     @app_commands.command(name="help", description="Get a list of available commands (paginated).")
     @cooldown(cl=2, tm=10.0, ft=3)
@@ -798,22 +838,26 @@ class FunCommands(app_commands.Group):
     async def pokedex(self, interaction: discord.Interaction, pokemon: str | None = None):
         await interaction.response.defer(ephemeral=False)
         if pokemon is None:
-            # Get a random pokemon by ID (1-1025 as of current gen)
             poke_name = str(random.randint(1, 1025))
         else:
-            poke_name = pokemon.lower().strip()
+            poke_name = urllib.parse.quote(pokemon.lower().strip(), safe="")
         api_url = f"https://pokeapi.co/api/v2/pokemon/{poke_name}"
 
         session = self.bot.http_session
         if not session:
-            log.error("HTTP session missing for xkcd command")
+            log.error("HTTP session missing for pokedex command")
             await interaction.followup.send("❌ HTTP session not available.", ephemeral=True)
             return
-        async with session.get(api_url) as resp:
-            if resp.status != 200:
-                await interaction.followup.send(f"❌ Pokémon `{pokemon}` not found.", ephemeral=True)
-                return
-            data = await resp.json()
+        try:
+            async with session.get(api_url, headers=DEFAULT_HTTP_HEADERS, timeout=10) as resp:
+                if resp.status != 200:
+                    await interaction.followup.send(f"❌ Pokémon `{pokemon}` not found.", ephemeral=True)
+                    return
+                data = await resp.json()
+        except Exception as e:
+            log.error(f"PokeAPI error: {e}")
+            await interaction.followup.send("❌ Error contacting PokéAPI.", ephemeral=True)
+            return
 
         # Build embed
         embed = discord.Embed(
@@ -860,7 +904,7 @@ class FunCommands(app_commands.Group):
         # 1. Determine target comic number
         latest_num = None
         try:
-            async with session.get("https://xkcd.com/info.0.json") as resp:
+            async with session.get("https://xkcd.com/info.0.json", headers=DEFAULT_HTTP_HEADERS, timeout=10) as resp:
                 if resp.status == 200:
                     latest_data = await resp.json()
                     latest_num = latest_data['num']
@@ -892,7 +936,7 @@ class FunCommands(app_commands.Group):
 
         # 2. Fetch Comic Image Data
         try:
-            async with session.get(f"https://xkcd.com/{target_num}/info.0.json") as resp:
+            async with session.get(f"https://xkcd.com/{target_num}/info.0.json", headers=DEFAULT_HTTP_HEADERS, timeout=10) as resp:
                 if resp.status != 200:
                     return await interaction.followup.send(f"❌ Failed to fetch comic #{target_num}.", ephemeral=True)
                 comic_data = await resp.json()
@@ -909,15 +953,16 @@ class FunCommands(app_commands.Group):
         if explain:
             try:
                 # We use the raw text scraping approach for speed
-                async with session.get(explain_url) as resp:
+                async with session.get(explain_url, headers=DEFAULT_HTTP_HEADERS, timeout=10) as resp:
                     if resp.status == 200:
                         html = await resp.text()
-                        # Simple regex/split parsing for the "Explanation" section
-                        # We look for <span class="mw-headline" id="Explanation">Explanation</span>
-                        # and extract everything until the next header.
-                        parts = re.split(r'<h2><span class="mw-headline" id="Explanation">Explanation</span>.*?</h2>', html, flags=re.DOTALL)
+                        parts = re.split(
+                            r'<h2[^>]*>(?:<span[^>]*id="Explanation"[^>]*>.*?</span>|.*?id="Explanation".*?)</h2>',
+                            html,
+                            flags=re.DOTALL | re.IGNORECASE,
+                        )
                         if len(parts) > 1:
-                            content = parts[1].split('<h2>')[0]
+                            content = parts[1].split('<h2')[0]
                             # Clean up HTML tags
                             explanation_text = re.sub(r'<[^>]+>', '', content).strip()
                             # Truncate and clean whitespace
@@ -951,7 +996,7 @@ class FunCommands(app_commands.Group):
         await interaction.response.defer(ephemeral=False)
         
         if term:
-            api_url = f"https://api.urbandictionary.com/v0/define?term={term}"
+            api_url = f"https://api.urbandictionary.com/v0/define?term={urllib.parse.quote_plus(term)}"
         else:
             api_url = "https://api.urbandictionary.com/v0/random"
 
@@ -961,7 +1006,7 @@ class FunCommands(app_commands.Group):
             await interaction.followup.send("❌ HTTP session not available.", ephemeral=True)
             return
         try:
-            async with session.get(api_url) as resp:
+            async with session.get(api_url, headers=DEFAULT_HTTP_HEADERS, timeout=10) as resp:
                 if resp.status != 200:
                     log.error(f"Urban Dictionary API failed: {resp.status}")
                     await interaction.followup.send("❌ Failed to fetch definition.", ephemeral=True)
@@ -978,10 +1023,16 @@ class FunCommands(app_commands.Group):
             await interaction.followup.send(f"❌ No definitions found for `{term}`." if term else "❌ No random definitions found.", ephemeral=True)
             return
 
+        safe_entries = [e for e in entries if _is_urban_entry_safe(e)]
+        if not safe_entries:
+            log.warningtrace(f"Urban Dictionary results filtered for: {term or 'random'}")
+            await interaction.followup.send("🛡️ Returned definitions were filtered for slurs/explicit hate speech.", ephemeral=True)
+            return
+
         log.successtrace(f"Urban Dictionary definition fetched for {interaction.user.id}: {term or 'random'}")
-        entry = random.choice(entries)
-        definition = entry.get("definition", "No definition provided.").strip()
-        example = entry.get("example", "").strip()
+        entry = random.choice(safe_entries)
+        definition = entry.get("definition", "No definition provided.").replace("[", "").replace("]", "").strip()
+        example = entry.get("example", "").replace("[", "").replace("]", "").strip()
         thumbs_up = entry.get("thumbs_up", 0)
         thumbs_down = entry.get("thumbs_down", 0)
         author = entry.get("author", "Unknown")
@@ -1193,7 +1244,7 @@ class FunCommands(app_commands.Group):
                 log.error("HTTP session missing for exchange command")
                 return await interaction.followup.send("❌ HTTP session not available.", ephemeral=True)
             try:
-                async with session.get(url, timeout=10) as resp:
+                async with session.get(url, headers=DEFAULT_HTTP_HEADERS, timeout=10) as resp:
                     if resp.status != 200:
                         log.error(f"Exchange API returned status {resp.status}: {await resp.text()}")
                         return await interaction.followup.send(f"❌ API error: Status {resp.status}", ephemeral=True)
@@ -1295,7 +1346,7 @@ class FunCommands(app_commands.Group):
 
             url = 'https://bored-api.appbrewery.com/random'
             
-            async with session.get(url, timeout=10) as resp:
+            async with session.get(url, headers=DEFAULT_HTTP_HEADERS, timeout=10) as resp:
                 http_status = resp.status
                 
                 if http_status == 429:
@@ -1327,7 +1378,9 @@ class FunCommands(app_commands.Group):
             key = data.get('key')
 
             # Price emoji
-            if price <= 0.1:
+            if not isinstance(price, (int, float)):
+                price_emoji = '❓'
+            elif price <= 0.1:
                 price_emoji = '💸'
             elif price <= 0.3:
                 price_emoji = '🪙'
@@ -1337,10 +1390,12 @@ class FunCommands(app_commands.Group):
                 price_emoji = '🤑'
 
             # Availability emoji
-            if availability >= 0.3:
-                av_emoji = '❗'
+            if not isinstance(availability, (int, float)):
+                av_emoji = '♾️'
             elif availability >= 0.6:
                 av_emoji = '✨'
+            elif availability >= 0.3:
+                av_emoji = '❗'
             else:
                 av_emoji = '♾️'
 

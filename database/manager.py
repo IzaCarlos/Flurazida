@@ -286,6 +286,8 @@ class DatabaseManager:
                     try:
                         self._economy_conn = await aiosqlite.connect(ECONOMY_DB_PATH)
                         await self._economy_conn.execute("PRAGMA foreign_keys = ON")
+                        await self._economy_conn.execute("PRAGMA journal_mode = WAL")
+                        await self._economy_conn.execute("PRAGMA busy_timeout = 5000")
                     except Exception as e:
                         self.health_ok = False
                         msg = f"CRITICAL: Failed to connect to Economy database at {ECONOMY_DB_PATH}: {e}"
@@ -300,6 +302,8 @@ class DatabaseManager:
                 if not self._moderator_conn:
                     try:
                         self._moderator_conn = await aiosqlite.connect(MODERATOR_DB_PATH)
+                        await self._moderator_conn.execute("PRAGMA journal_mode = WAL")
+                        await self._moderator_conn.execute("PRAGMA busy_timeout = 5000")
                     except Exception as e:
                         self.health_ok = False
                         msg = f"CRITICAL: Failed to connect to Moderator database at {MODERATOR_DB_PATH}: {e}"
@@ -398,6 +402,12 @@ async def init_databases():
         """)
         await mod_conn.execute("""
         CREATE INDEX IF NOT EXISTS idx_cases_guild_id ON cases(guild_id)
+        """)
+        await mod_conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_cases_guild_user ON cases(guild_id, user_id)
+        """)
+        await mod_conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_cases_expiry ON cases(action_type, expiry)
         """)
         await mod_conn.commit()
         log.database("Moderator database initialized successfully")
@@ -1306,19 +1316,36 @@ async def get_case(guild_id, case_number):
         return await cursor.fetchone()
 
 @log_mod_call
-async def remove_case(guild_id, case_number):
+async def remove_case(guild_id, case_number) -> bool:
     """Remove a case by case_number and guild_id."""
     conn = await db.get_moderator()
-    await conn.execute("DELETE FROM cases WHERE guild_id = ? AND case_number = ?", (guild_id, case_number))
+    async with conn.execute("DELETE FROM cases WHERE guild_id = ? AND case_number = ?", (guild_id, case_number)) as cursor:
+        deleted = cursor.rowcount > 0
     await conn.commit()
+    return deleted
 
 @log_mod_call
-async def edit_case_reason(guild_id, case_number, new_reason):
+async def edit_case_reason(guild_id, case_number, new_reason) -> bool:
     """Edit the reason of a specific case."""
     conn = await db.get_moderator()
-    await conn.execute("UPDATE cases SET reason = ? WHERE guild_id = ? AND case_number = ?",
-                      (new_reason, guild_id, case_number))
+    async with conn.execute(
+        "UPDATE cases SET reason = ? WHERE guild_id = ? AND case_number = ?",
+        (new_reason, guild_id, case_number),
+    ) as cursor:
+        updated = cursor.rowcount > 0
     await conn.commit()
+    return updated
+
+async def clear_case_expiry(guild_id: int, user_id: int, action_type: str = "ban") -> int:
+    """Mark active timed cases as expired/handled so moderation_expiry_task stops re-fetching them."""
+    conn = await db.get_moderator()
+    async with conn.execute(
+        "UPDATE cases SET expiry = 0 WHERE guild_id = ? AND user_id = ? AND action_type = ? AND expiry > 0",
+        (guild_id, user_id, action_type),
+    ) as cursor:
+        updated = cursor.rowcount
+    await conn.commit()
+    return updated
 
 # Do not log because it spams terminal like hell
 async def get_expired_cases(guild_id, action_type, now=None):

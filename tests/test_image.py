@@ -401,3 +401,235 @@ async def test_speechbubble_command():
     )
     assert cmd._send_image_bytes.call_count == 1
     assert cmd._send_image_bytes.call_args[0][2] == "speechbubble.gif"
+
+
+@pytest.mark.asyncio
+async def test_force_gif_static_png_returns_gif():
+    """forcegif should output a GIF even for a single-frame PNG without duplicating frames."""
+    bot = MagicMock()
+    cmd = ImageCommands(bot)
+
+    interaction = AsyncMock()
+    interaction.user.id = 99991
+
+    attachment = AsyncMock()
+    attachment.filename = "static.png"
+    attachment.read.return_value = create_dummy_png_bytes(80, 80, (12, 180, 240, 255))
+
+    cmd._send_image_bytes = AsyncMock()
+    await cmd.force_gif.callback(cmd, interaction, image=attachment)
+
+    cmd._send_image_bytes.assert_called_once()
+    out_bytes = cmd._send_image_bytes.call_args[0][1]
+    assert cmd._send_image_bytes.call_args[0][2] == "forced.gif"
+    im = Image.open(io.BytesIO(out_bytes))
+    assert im.format == "GIF"
+    assert getattr(im, "n_frames", 1) == 1
+
+
+def test_force_gif_animated_webp_to_gif():
+    """Animated WebP inputs should convert cleanly to multi-frame GIFs."""
+    bot = MagicMock()
+    cmd = ImageCommands(bot)
+
+    f1 = Image.new("RGBA", (64, 64), (255, 0, 0, 255))
+    f2 = Image.new("RGBA", (64, 64), (0, 255, 0, 255))
+    bio = io.BytesIO()
+    f1.save(bio, format="WEBP", save_all=True, append_images=[f2], duration=100, loop=0)
+
+    out_bytes = cmd._force_gif_sync(bio.getvalue())
+    im = Image.open(io.BytesIO(out_bytes))
+    assert im.format == "GIF"
+    assert getattr(im, "n_frames", 1) == 2
+
+
+@pytest.mark.asyncio
+async def test_send_image_bytes_over_20mb_uses_litterbox(monkeypatch):
+    """Payloads over 20 MB should upload to Litterbox instead of failing Discord's 20 MB cap."""
+    import commands.image as image_mod
+
+    bot = MagicMock()
+    bot.http_session = MagicMock()
+    cmd = ImageCommands(bot)
+    interaction = AsyncMock()
+
+    mock_upload = AsyncMock(return_value="https://litter.catbox.moe/abc123.gif")
+    monkeypatch.setattr(image_mod, "upload_to_litterbox", mock_upload)
+
+    oversized = b"x" * (image_mod.DISCORD_MAX_UPLOAD_BYTES + 1)
+    await cmd._send_image_bytes(interaction, oversized, "forced.gif")
+
+    mock_upload.assert_called_once()
+    interaction.followup.send.assert_called_once()
+    assert "https://litter.catbox.moe/abc123.gif" in interaction.followup.send.call_args.kwargs["content"]
+
+
+def test_extract_klipy_gif_from_html():
+    from commands.image import _extract_klipy_gif_from_html
+
+    html = (
+        '<script id="__NEXT_DATA__" type="application/json">'
+        '{"props":{"pageProps":{"gif":{"webp":"https://static2.klipy.com/ii/a.webp","url":"https://static2.klipy.com/ii/a.gif"}}}}'
+        '</script>'
+    )
+    assert _extract_klipy_gif_from_html(html) == "https://static2.klipy.com/ii/a.gif"
+
+
+@pytest.mark.asyncio
+async def test_select_image_klipy_prefers_gif_over_webp():
+    """select_image should resolve Klipy embed/links to .gif rather than selecting .webp."""
+    import commands.image as image_mod
+
+    image_mod.USER_SELECTED.clear()
+
+    class _FakeResp:
+        def __init__(self, status, headers, url, body=""):
+            self.status = status
+            self.headers = headers
+            self.url = url
+            self._body = body
+
+        async def text(self, errors="strict"):
+            return self._body
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _FakeSession:
+        def head(self, url, **kwargs):
+            if url == "https://static2.klipy.com/ii/sample.gif":
+                return _FakeResp(200, {"Content-Type": "image/gif"}, url)
+            return _FakeResp(404, {}, url)
+
+        def get(self, url, **kwargs):
+            if "klipy.com/gifs/" in url:
+                html = '<meta property="og:image" content="https://static2.klipy.com/ii/sample.gif" />'
+                return _FakeResp(200, {"Content-Type": "text/html"}, url, html)
+            return _FakeResp(404, {}, url)
+
+    interaction = AsyncMock()
+    interaction.user.id = 424242
+    interaction.client.http_session = _FakeSession()
+
+    embed = MagicMock()
+    embed.url = "https://klipy.com/gifs/sample-123"
+    embed.image = MagicMock(url="https://static2.klipy.com/ii/sample.webp")
+    embed.thumbnail = None
+
+    message = MagicMock()
+    message.attachments = []
+    message.content = "https://klipy.com/gifs/sample-123"
+    message.embeds = [embed]
+
+    url, fname = await image_mod.select_image.callback(interaction, message)
+    assert url == "https://static2.klipy.com/ii/sample.gif"
+    assert fname == "sample.gif"
+    assert image_mod.USER_SELECTED[424242][0] == "https://static2.klipy.com/ii/sample.gif"
+
+
+def test_wrap_text_narrow_width_no_infinite_loop():
+    """wrap_text must terminate even when max_width is narrower than a single character."""
+    bot = MagicMock()
+    cmd = ImageCommands(bot)
+    font = get_test_font()
+    wrapped = cmd.wrap_text("supercalifragilistic", font, max_width=2)
+    assert len(wrapped) >= 1
+
+
+def test_motion_blur_scales_with_radius():
+    """Higher radius must spread pixel intensity farther than low radius."""
+    bot = MagicMock()
+    cmd = ImageCommands(bot)
+    img = Image.new("RGBA", (120, 40), (0, 0, 0, 255))
+    for y in range(40):
+        for x in range(58, 63):
+            img.putpixel((x, y), (255, 255, 255, 255))
+
+    low = cmd._motion_blur_frame(img, radius=2.0, angle=0.0)
+    high = cmd._motion_blur_frame(img, radius=30.0, angle=0.0)
+    # At x=70 (10px right of stripe), radius=30 spreads light there while radius=2 does not
+    assert high.getpixel((70, 20))[0] > low.getpixel((70, 20))[0]
+
+
+@pytest.mark.asyncio
+async def test_speechbubble_right_cutout_has_transparent_bubble():
+    """right.png cutout mode should carve transparent pixels in the top bubble area."""
+    bot = MagicMock()
+    cmd = ImageCommands(bot)
+    interaction = AsyncMock()
+    interaction.user.id = 5151
+
+    attachment = AsyncMock()
+    attachment.filename = "bg.png"
+    attachment.read.return_value = create_dummy_png_bytes(200, 200, (100, 150, 200, 255))
+
+    cmd._send_image_bytes = AsyncMock()
+    await cmd.speechbubble.callback(
+        cmd,
+        interaction,
+        position=Choice(name="Right", value="right"),
+        style="cutout",
+        image=attachment,
+    )
+
+    out_bytes = cmd._send_image_bytes.call_args[0][1]
+    im = Image.open(io.BytesIO(out_bytes)).convert("RGBA")
+    # Top-center inside the bubble cutout should be transparent; bottom-center should remain opaque
+    assert im.getpixel((100, 5))[3] < 128
+    assert im.getpixel((100, 180))[3] > 200
+
+
+@pytest.mark.asyncio
+async def test_globe_command_mesh():
+    """globe command should produce an animated GIF quickly via MESH projection."""
+    bot = MagicMock()
+    cmd = ImageCommands(bot)
+    interaction = AsyncMock()
+    interaction.user.id = 6161
+
+    attachment = AsyncMock()
+    attachment.filename = "world.png"
+    attachment.read.return_value = create_dummy_png_bytes(160, 160, (200, 50, 50, 255))
+
+    cmd._send_image_bytes = AsyncMock()
+    await cmd.globe.callback(cmd, interaction, rotations=1, frames_count=8, image=attachment)
+
+    out_bytes = cmd._send_image_bytes.call_args[0][1]
+    im = Image.open(io.BytesIO(out_bytes))
+    assert im.format == "GIF"
+    assert getattr(im, "n_frames", 1) == 8
+
+
+@pytest.mark.asyncio
+async def test_qrcode_scans_transparent_png():
+    """qrcode scanning should decode QR codes with transparent backgrounds."""
+    import commands.image as image_mod
+    if not image_mod.ZBAR_AVAILABLE:
+        pytest.skip("zbar not available")
+
+    import qrcode as qr_lib
+    qr = qr_lib.make("https://flurazide.test").convert("RGBA")
+    px = qr.load()
+    for y in range(qr.height):
+        for x in range(qr.width):
+            if px[x, y][0] > 128:
+                px[x, y] = (0, 0, 0, 0)
+    bio = io.BytesIO()
+    qr.save(bio, format="PNG")
+
+    bot = MagicMock()
+    cmd = ImageCommands(bot)
+    interaction = AsyncMock()
+    interaction.user.id = 7171
+
+    attachment = AsyncMock()
+    attachment.filename = "qr.png"
+    attachment.read.return_value = bio.getvalue()
+
+    await cmd.qrcode.callback(cmd, interaction, image=attachment)
+    interaction.followup.send.assert_called_once()
+    embed = interaction.followup.send.call_args.kwargs["embed"]
+    assert "https://flurazide.test" in embed.description

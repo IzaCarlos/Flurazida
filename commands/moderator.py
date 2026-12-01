@@ -19,6 +19,7 @@ from database import (
     insert_case,
     remove_case,
     edit_case_reason,
+    clear_case_expiry,
 )
 from config import cooldown
 from logging_modules.custom_logger import get_logger
@@ -195,7 +196,7 @@ class ModeratorCommands(app_commands.Group):
     @app_commands.command(name="ban", description="Bans a user from the server (optionally timed).")
     @app_commands.describe(
         user="User to ban",
-        duration="Ban duration (e.g. 1d, 12h, 30m, 7 days). Default is 7 days.",
+        duration="Ban duration (e.g. 1d, 12h, 7 days, or 'perm' for permanent). Default is 7 days.",
         reason="Reason for the ban"
     )
     @app_commands.checks.has_permissions(ban_members=True)
@@ -216,19 +217,23 @@ class ModeratorCommands(app_commands.Group):
         if error_msg:
             return await interaction.followup.send(error_msg, ephemeral=True)
 
-        # Duration parsing
-        duration_seconds = parse_duration(duration)
-        if duration_seconds is None or duration_seconds <= 0:
-            return await interaction.followup.send(
-                "❌ Invalid duration format. Try something like `3d`, `12h`, `30m`, or `7 days`.",
-                ephemeral=True
-            )
-
-        expiry = int(time.time()) + duration_seconds
+        dur_norm = (duration or "").strip().lower()
+        if dur_norm in ("perm", "permanent", "forever", "0"):
+            expiry = 0
+            dur_label = "permanently"
+        else:
+            duration_seconds = parse_duration(duration)
+            if duration_seconds is None or duration_seconds <= 0:
+                return await interaction.followup.send(
+                    "❌ Invalid duration format. Try `3d`, `12h`, `30m`, `7 days`, or `perm`.",
+                    ephemeral=True
+                )
+            expiry = int(time.time()) + duration_seconds
+            dur_label = f"for {duration}"
 
         # Execute ban
         try:
-            await interaction.guild.ban(user, reason=reason, delete_message_days=0)
+            await interaction.guild.ban(user, reason=reason, delete_message_seconds=0)
         except discord.Forbidden:
             log.warningtrace(f"Ban permission denied for {interaction.user.id} on {user.id}")
             return await interaction.followup.send("❌ I do not have permission to ban this user!", ephemeral=True)
@@ -251,14 +256,13 @@ class ModeratorCommands(app_commands.Group):
         except Exception as db_error:
             log.error(f"Failed to log ban case to database: {db_error}", exc_info=True)
 
-        # Confirmation message
         await interaction.followup.send(
-            f"✅ **{user.mention} has been banned for {duration}.**\nReason: `{reason}`",
+            f"✅ **{user.mention} has been banned {dur_label}.**\nReason: `{reason}`",
             ephemeral=False
         )
 
     @app_commands.command(name="unban", description="Unbans a user from the server.")
-    @app_commands.describe(user_id="The ID of the user to unban", reason="Reason for unban")
+    @app_commands.describe(user_id="The ID or @mention of the user to unban", reason="Reason for unban")
     @app_commands.checks.has_permissions(ban_members=True)
     @app_commands.checks.bot_has_permissions(ban_members=True)
     @app_commands.guild_only()
@@ -267,18 +271,33 @@ class ModeratorCommands(app_commands.Group):
         log.trace(f"Unban invoked by {interaction.user.id} on {user_id}")
         await interaction.response.defer(ephemeral=False)
 
+        clean_id = user_id.strip().lstrip("<@!").rstrip(">")
         try:
-            user_obj = await self.bot.fetch_user(int(user_id))
+            uid = int(clean_id)
+            user_obj = await self.bot.fetch_user(uid)
             await interaction.guild.unban(user_obj, reason=reason or "Manual unban")
-            
-            log.successtrace(f"Unban successful: {user_id} by {interaction.user.id}")
+            try:
+                await clear_case_expiry(interaction.guild.id, user_obj.id, "ban")
+                await insert_case(
+                    interaction.guild.id,
+                    user_obj.id,
+                    user_obj.name,
+                    reason or "Manual unban",
+                    "unban",
+                    interaction.user.id,
+                    int(time.time()),
+                )
+            except Exception as db_error:
+                log.error(f"Failed to update/log unban case: {db_error}", exc_info=True)
+
+            log.successtrace(f"Unban successful: {uid} by {interaction.user.id}")
             await interaction.followup.send(f"✅ **{user_obj.mention} has been unbanned.**", ephemeral=False)
         except discord.NotFound:
             log.warningtrace(f"Unban user not found: {user_id}")
             return await interaction.followup.send("❌ User not found or not banned.", ephemeral=True)
         except ValueError:
-             log.warningtrace(f"Unban invalid user ID: {user_id}")
-             return await interaction.followup.send("❌ Invalid User ID.", ephemeral=True)
+            log.warningtrace(f"Unban invalid user ID: {user_id}")
+            return await interaction.followup.send("❌ Invalid User ID.", ephemeral=True)
         except discord.Forbidden:
             log.warningtrace(f"Unban permission denied for {interaction.user.id} on {user_id}")
             return await interaction.followup.send("❌ I do not have permission to unban this user!", ephemeral=True)
@@ -307,23 +326,32 @@ class ModeratorCommands(app_commands.Group):
             log.error(f"Error warning user {user.id}: {e}", exc_info=True)
             await interaction.followup.send("❌ An error occurred while logging the warning.", ephemeral=True)
 
-    @app_commands.command(name="cases", description="View all cases for the server with pagination.")
+    @app_commands.command(name="cases", description="View moderation cases for the server (optionally filtered by user).")
+    @app_commands.describe(user="Filter cases for a specific user (optional)")
     @app_commands.checks.has_permissions(view_audit_log=True)
     @app_commands.checks.bot_has_permissions(view_audit_log=True)
     @app_commands.guild_only()
     @cooldown(cl=10, tm=20.0, ft=3)
-    async def cases(self, interaction: Interaction):
+    async def cases(self, interaction: Interaction, user: Optional[discord.User] = None):
         await interaction.response.defer(ephemeral=False)
         log.trace(f"Cases invoked by {interaction.user.id}")
         
         try:
-            cases = await get_cases_for_guild(interaction.guild.id)
+            if user is not None:
+                raw = await get_cases_for_user(interaction.guild.id, user.id)
+                cases = [
+                    (c[0], user.id, user.name, c[1], c[2], c[3], c[4], c[5])
+                    for c in raw
+                ]
+            else:
+                cases = await get_cases_for_guild(interaction.guild.id, limit=200)
         except Exception as e:
             log.error(f"Error fetching cases for guild {interaction.guild.id}: {e}", exc_info=True)
             return await interaction.followup.send("❌ An error occurred while fetching cases.", ephemeral=True)
         
         if not cases:
-            return await interaction.followup.send("No cases found for this server.", ephemeral=True)
+            msg = f"No cases found for {user.mention}." if user else "No cases found for this server."
+            return await interaction.followup.send(msg, ephemeral=True)
 
         CASES_PER_PAGE = 10
 
@@ -403,15 +431,19 @@ class ModeratorCommands(app_commands.Group):
             return await interaction.followup.send(f"❌ No case found with ID {case_id} in this server.", ephemeral=True)
 
         embed = discord.Embed(title=f"Case #{case[0]} Details", color=discord.Color.blue())
+        details = (
+            f"User: <@{case[1]}> ({case[2]})\n"
+            f"Type: {case[4]}\n"
+            f"Reason: {case[3]}\n"
+            f"Moderator: <@{case[6]}>\n"
+            f"Timestamp: <t:{case[5]}:F>"
+        )
+        if case[7]:
+            details += f"\nExpiry: <t:{case[7]}:R>"
         embed.add_field(
             name=f"Case #{case[0]}",
-            value=f"User: <@{case[1]}> ({case[2]})\n"
-                f"Type: {case[4]}\n"
-                f"Reason: {case[3]}\n"
-                f"Moderator: <@{case[6]}>\n"
-                f"Timestamp: <t:{case[5]}:F>\n"
-                f"Expiry: <t:{case[7]}:R>" if case[7] else "",
-            inline=False
+            value=details,
+            inline=False,
         )
         try:
             await interaction.followup.send(embed=embed, ephemeral=False)
@@ -450,7 +482,9 @@ class ModeratorCommands(app_commands.Group):
         await interaction.response.defer(ephemeral=True)
 
         try:
-            await edit_case_reason(interaction.guild.id, case_number, new_reason)
+            updated = await edit_case_reason(interaction.guild.id, case_number, new_reason)
+            if not updated:
+                return await interaction.followup.send(f"❌ No case found with ID #{case_number}.", ephemeral=True)
             log.successtrace(f"Case edited: #{case_number} by {interaction.user.id}")
             await interaction.followup.send(f"✅ Case #{case_number} updated.", ephemeral=True)
         except Exception as e:
@@ -653,6 +687,8 @@ class ModeratorCommands(app_commands.Group):
     @app_commands.command(name="nickname", description="Change a user's nickname")
     @app_commands.describe(target="The user to nickname", name="The new nickname (leave empty to reset)")
     @app_commands.default_permissions(manage_nicknames=True)
+    @app_commands.guild_only()
+    @cooldown(cl=5, tm=15.0, ft=3)
     async def nickname(self, interaction: Interaction, target: discord.Member, name: str = None):
         if not interaction.guild:
             return await interaction.response.send_message("❌ This command must be used in a server.", ephemeral=True)
@@ -677,6 +713,8 @@ class ModeratorCommands(app_commands.Group):
     @app_commands.command(name="history", description="View moderation history for a user")
     @app_commands.describe(target="The user to check")
     @app_commands.default_permissions(manage_messages=True)
+    @app_commands.guild_only()
+    @cooldown(cl=5, tm=15.0, ft=3)
     async def history(self, interaction: Interaction, target: discord.Member):
         if not interaction.guild:
             return await interaction.response.send_message("❌ This command must be used in a server.", ephemeral=True)
@@ -711,6 +749,8 @@ class ModeratorCommands(app_commands.Group):
         app_commands.Choice(name="Unlock", value="unlock"),
     ])
     @app_commands.default_permissions(manage_channels=True)
+    @app_commands.guild_only()
+    @cooldown(cl=10, tm=30.0, ft=3)
     async def lockdown(self, interaction: Interaction, scope: app_commands.Choice[str] = None, action: app_commands.Choice[str] = None):
         if not interaction.guild:
             return await interaction.response.send_message("❌ This command must be used in a server.", ephemeral=True)
