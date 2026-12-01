@@ -48,6 +48,8 @@ class StatusReporter:
         self._session = session
         self._private_key = None
         self.api_url = ""
+        self.last_status: Optional[int] = None
+        self.non_retryable_error: bool = False
 
         if not api_url or not private_key_pem:
             self.enabled = False
@@ -93,6 +95,9 @@ class StatusReporter:
         if not self.enabled:
             return False
 
+        self.last_status = None
+        self.non_retryable_error = False
+
         payload = {
             "bot_id": self.bot_id,
             "timestamp": time.time(),
@@ -106,17 +111,23 @@ class StatusReporter:
                 async with session.post(
                     f"{self.api_url}/status/update", json=payload,
                 ) as resp:
+                    self.last_status = resp.status
                     if resp.status == 200:
                         logger.debug("Status sent for %s", self.bot_id)
                         return True
                     body = await resp.text()
+                    # Don't retry permanent client/auth/404 errors
+                    if 400 <= resp.status < 500 and resp.status != 429:
+                        self.non_retryable_error = True
+                        logger.warning(
+                            "Status update rejected (%d, non-retryable): %s",
+                            resp.status, body,
+                        )
+                        return False
                     logger.warning(
                         "Attempt %d/%d failed (%d): %s",
                         attempt + 1, max_retries, resp.status, body,
                     )
-                    # Don't retry client/auth errors
-                    if 400 <= resp.status < 500 and resp.status != 429:
-                        return False
             except Exception as exc:
                 logger.warning(
                     "Attempt %d/%d connection error: %s",
@@ -182,6 +193,13 @@ class BotMonitor:
                 await asyncio.sleep(self.interval)
                 continue
 
+            if getattr(self.reporter, "non_retryable_error", False):
+                logger.error(
+                    "Stopping BotMonitor: dashboard returned non-retryable status %s.",
+                    getattr(self.reporter, "last_status", "unknown"),
+                )
+                return
+
             self._consecutive_failures += 1
             if self.max_consecutive_failures > 0 and self._consecutive_failures >= self.max_consecutive_failures:
                 logger.error(
@@ -191,6 +209,10 @@ class BotMonitor:
                 return
 
             delay = min(self.interval * (2 ** self._consecutive_failures), self.max_backoff)
+            logger.warning(
+                "BotMonitor cycle %d/%d failed; retrying in %ds.",
+                self._consecutive_failures, self.max_consecutive_failures, delay,
+            )
             await asyncio.sleep(delay)
 
     def _collect_all(self) -> Dict[str, Any]:
@@ -417,6 +439,10 @@ class ConfigSync:
                     self.maintenance_mode = True
                     self._maintenance_etag = resp_mt.headers.get("ETag")
                 elif resp_mt.status >= 400:
+                    if 400 <= resp_mt.status < 500 and resp_mt.status != 429:
+                        logger.error("Stopping ConfigSync: maintenance check returned %d (non-retryable).", resp_mt.status)
+                        self.enabled = False
+                        return False
                     logger.warning("Maintenance check returned %d", resp_mt.status)
                     return False
             
@@ -458,6 +484,10 @@ class ConfigSync:
                     self.maintenance_mode = True
                     return True
                 else:
+                    if 400 <= resp.status < 500 and resp.status != 429:
+                        logger.error("Stopping ConfigSync: config pull returned %d (non-retryable).", resp.status)
+                        self.enabled = False
+                        return False
                     logger.warning("Bulk config pull returned %d", resp.status)
                     return False
         except Exception as exc:
@@ -486,6 +516,9 @@ class ConfigSync:
                 await asyncio.sleep(self.interval)
                 continue
 
+            if not self.enabled:
+                return
+
             self._consecutive_failures += 1
             if self.max_consecutive_failures > 0 and self._consecutive_failures >= self.max_consecutive_failures:
                 logger.error(
@@ -495,6 +528,10 @@ class ConfigSync:
                 return
 
             delay = min(self.interval * (2 ** self._consecutive_failures), self.max_backoff)
+            logger.warning(
+                "ConfigSync cycle %d/%d failed; retrying in %ds.",
+                self._consecutive_failures, self.max_consecutive_failures, delay,
+            )
             await asyncio.sleep(delay)
 
     async def close(self):

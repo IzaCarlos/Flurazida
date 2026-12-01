@@ -76,6 +76,7 @@ async def test_bot_monitor_stops_after_max_consecutive_failures(monkeypatch):
 
     rep = MagicMock()
     rep.enabled = True
+    rep.non_retryable_error = False
     rep.send = AsyncMock(return_value=False)
 
     bot = MagicMock()
@@ -94,6 +95,38 @@ async def test_bot_monitor_stops_after_max_consecutive_failures(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_bot_monitor_stops_immediately_on_404(monkeypatch):
+    monkeypatch.setattr(status.asyncio, "sleep", AsyncMock())
+
+    session = MagicMock()
+    session.closed = False
+    calls = 0
+
+    def fake_post(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return _FakeResp(404, '{"code":404,"message":"Application not found"}')
+
+    session.post = fake_post
+    rep = StatusReporter("https://dash.example", _make_test_pem(), "flurazide", session=session)
+
+    bot = MagicMock()
+    bot.user = MagicMock(name="Flurazide")
+    bot.user.name = "Flurazide"
+    bot.user.avatar = None
+    bot.guilds = []
+    bot.shards = None
+    bot.latency = 0.05
+    bot.is_closed.return_value = False
+
+    monitor = BotMonitor(rep, bot, interval=60, max_consecutive_failures=5)
+    await monitor.run_forever()
+
+    assert calls == 1
+    assert rep.non_retryable_error is True
+
+
+@pytest.mark.asyncio
 async def test_config_sync_stops_after_max_consecutive_failures(monkeypatch):
     monkeypatch.setattr(status.asyncio, "sleep", AsyncMock())
 
@@ -106,3 +139,27 @@ async def test_config_sync_stops_after_max_consecutive_failures(monkeypatch):
     await sync.run_forever()
 
     assert sync.sync_all.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_config_sync_stops_immediately_on_404(monkeypatch):
+    monkeypatch.setattr(status.asyncio, "sleep", AsyncMock())
+
+    session = MagicMock()
+    session.closed = False
+    calls = 0
+
+    def fake_get(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return _FakeResp(404, '{"code":404,"message":"Application not found"}')
+
+    session.get = fake_get
+    bot = MagicMock()
+    bot.is_ready.return_value = True
+
+    sync = ConfigSync("https://dash.example", "flurazide", bot, interval=60, max_consecutive_failures=5, session=session)
+    await sync.run_forever()
+
+    assert calls == 1
+    assert sync.enabled is False
